@@ -30,7 +30,7 @@
 
 namespace companion {
 
-constexpr int CatCount = 9;
+constexpr int CatCount = 10;
 
 struct PaletteColor {
     const wchar_t* name;
@@ -60,12 +60,13 @@ inline int coatIndex(cat::CatCoat coat) {
         case cat::CatCoat::Abyssinian: return 6;
         case cat::CatCoat::Wolf:     return 7;
         case cat::CatCoat::LuoXiaohei: return 8;
+        case cat::CatCoat::Cow:        return 9;
         default:                    return -1;
     }
 }
 
 inline std::wstring defaultName(int idx) {
-    static const wchar_t* names[CatCount] = {L"黑猫", L"橘猫", L"三花猫", L"布偶猫", L"狸花猫", L"暹罗猫", L"阿比西尼亚猫", L"小蓝咪", L"罗小黑"};
+    static const wchar_t* names[CatCount] = {L"黑猫", L"橘猫", L"三花猫", L"布偶猫", L"狸花猫", L"暹罗猫", L"阿比西尼亚猫", L"小蓝咪", L"罗小黑", L"奶牛猫"};
     return (idx >= 0 && idx < CatCount) ? names[idx] : L"小猫";
 }
 

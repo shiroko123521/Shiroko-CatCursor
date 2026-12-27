@@ -21,7 +21,8 @@ enum class CatCoat {
     Siamese = 6,
     Abyssinian = 7,
     Wolf = 8,
-    LuoXiaohei = 9
+    LuoXiaohei = 9,
+    Cow = 10
 };
 
 // Exact port of CatRig from Resources/cat.js (3D IK + metaball SDF + marching squares
@@ -65,6 +66,7 @@ public:
                                : (opts.coat == CatCoat::Abyssinian) ? ABYSSINIAN_PAL
                                : (opts.coat == CatCoat::Wolf) ? WOLF_PAL
                                : (opts.coat == CatCoat::LuoXiaohei) ? LUOXIAOHEI_PAL
+                               : (opts.coat == CatCoat::Cow) ? COW_PAL
                                                                 : BLACK_PAL;
         double J = opts.scale;
         double G = J * std::max(1.0, ctx.getTransformScale());
@@ -127,6 +129,11 @@ public:
             ctx.clip();
             drawWolfCoat(ctx, rig, pal, hi);
             ctx.restore();
+        } else if (opts.coat == CatCoat::Cow) {
+            ctx.save();
+            ctx.clip();
+            drawCowCoat(ctx, rig, pal, hi);
+            ctx.restore();
         }
 
         drawFace(ctx, rig, Q, pal, G, hi);
@@ -169,6 +176,7 @@ private:
         bool hasInnerEar;
         bool hasCheek;
         bool luoStyle; // 罗小黑: huge round white-ring eyes, big lime inner ears
+        bool cowStyle; // 奶牛猫: lime-green iris with slit pupils, feathered black-and-white coat
     };
 
     static constexpr RGBA COL_INK     = RGBA::fromHex(0x050505);
@@ -275,6 +283,19 @@ private:
         RGBA::fromHex(0x4BBAC1), RGBA::fromHex(0x050505), // accent = cyan mouth
         RGBA::fromHex(0x9FD04B), RGBA::fromHex(0xF3A0AB),
         false, true, false, true
+    };
+
+    // 奶牛猫: milk-white tuxedo coat, charcoal cap + ears + saddle + tail,
+    // lime-green iris with dark slit pupils, pink nose and pink inner ears.
+    static constexpr CoatPalette COW_PAL = {
+        RGBA::fromHex(0xF8F5EF), RGBA::fromHex(0xCFCAC2),
+        RGBA::fromHex(0xC7DB4F), RGBA::fromHex(0x24241D),
+        RGBA::fromHex(0x7A1E2A), RGBA::fromHex(0x1D1C1A),
+        true, RGBA::fromHex(0x0C0D0B), false,
+        {255, 255, 255}, {153, 170, 72},
+        RGBA::fromHex(0xF2A1AA), RGBA::fromHex(0x1E1B1A),
+        RGBA::fromHex(0xF3AEB5), RGBA::fromHex(0x000000),
+        true, true, false, false, true
     };
 
     static constexpr RGBA RAGDOLL_POINT = RGBA::fromHex(0xBDB2A9);
@@ -2097,6 +2118,139 @@ private:
         }
     }
 
+    // 奶牛猫: a milk-white tuxedo cat with charcoal ears, cap, back saddle,
+    // rump spot and tail. Patches have feathered edges for natural transitions.
+    // The lime-green eyes get their own iris + vertical slit-pupil pass below.
+    void drawCowCoat(Canvas2D& ctx, const SolvedRig& rig, const CoatPalette& pal, bool hi) {
+        const RGBA ink = RGBA::fromHex(0x1D1C1A);
+        const RGBA milk = RGBA::fromHex(0xF8F5EF);
+
+        Vec3 spineVec = sub(rig.chest, rig.pelvis);
+        double halfLen = vlen(spineVec) * 0.5;
+        Vec3 fwd = nrm(spineVec, {0, 0, 1});
+        Vec3 up = nrm(add(rig.back, fwd, -dot(rig.back, fwd)), {0, 1, 0});
+        Vec3 right = cross(up, fwd); // +1 = cat's left side (viewer's right from the front)
+        double gUp = rig.up;
+        double slScale = clamp(std::pow(28.0 / std::max(rig.sl, 8.0), 0.25), 0.93, 1.13);
+        double bodyR = mix(15.2, 19.2, gUp) * slScale;
+        Vec3 bodyCenter = lerpV(rig.pelvis, rig.chest, 0.48);
+        EllipsoidFrame bodyEF = makeEllipsoidFrame(
+            bodyCenter,
+            {right.x * (bodyR + 1.4), right.y * (bodyR + 1.4), right.z * (bodyR + 1.4)},
+            {up.x * (bodyR + 1.2),    up.y * (bodyR + 1.2),    up.z * (bodyR + 1.2)},
+            {fwd.x * (halfLen + bodyR + 1.5), fwd.y * (halfLen + bodyR + 1.5), fwd.z * (halfLen + bodyR + 1.5)}
+        );
+        EllipsoidFrame headEF = makeEllipsoidFrame(
+            rig.head,
+            {rig.hx.x * (SKULL[0] * 1.08), rig.hx.y * (SKULL[0] * 1.08), rig.hx.z * (SKULL[0] * 1.08)},
+            {rig.hy.x * (SKULL[1] * 1.08), rig.hy.y * (SKULL[1] * 1.08), rig.hy.z * (SKULL[1] * 1.08)},
+            {rig.hz.x * (SKULL[2] * 1.08), rig.hz.y * (SKULL[2] * 1.08), rig.hz.z * (SKULL[2] * 1.08)}
+        );
+        EllipsoidFrame headCapEF = makeEllipsoidFrame(
+            rig.head,
+            {rig.hx.x * (SKULL[0] * 1.115), rig.hx.y * (SKULL[0] * 1.115), rig.hx.z * (SKULL[0] * 1.115)},
+            {rig.hy.x * (SKULL[1] * 1.115), rig.hy.y * (SKULL[1] * 1.115), rig.hy.z * (SKULL[1] * 1.115)},
+            {rig.hz.x * (SKULL[2] * 1.115), rig.hz.y * (SKULL[2] * 1.115), rig.hz.z * (SKULL[2] * 1.115)}
+        );
+
+        // Soft fur transitions: a few feathered rings take the place of a hard
+        // vector edge, so charcoal markings melt naturally into the milk coat.
+        auto softCap = [&](const EllipsoidFrame& ef, Vec3 dir, double cosRad, RGBA col) {
+            const double savedAlpha = ctx.globalAlpha();
+            constexpr double spread[6] = {0.110, 0.088, 0.066, 0.044, 0.022, 0.0};
+            constexpr double opacity[6] = {0.08, 0.11, 0.16, 0.22, 0.32, 1.0};
+            for (int layer = 0; layer < 6; ++layer) {
+                ctx.setGlobalAlpha(savedAlpha * opacity[layer]);
+                fillEllipsoidCap(ctx, ef, dir, std::max(0.05, cosRad - spread[layer]), col);
+            }
+            ctx.setGlobalAlpha(savedAlpha);
+        };
+        auto softFace = [&](double az, double el, double rx, double ry, double rot) {
+            const double savedAlpha = ctx.globalAlpha();
+            constexpr double size[6] = {1.20, 1.16, 1.12, 1.08, 1.04, 1.0};
+            constexpr double opacity[6] = {0.08, 0.11, 0.16, 0.22, 0.32, 1.0};
+            for (int layer = 0; layer < 6; ++layer) {
+                ctx.setGlobalAlpha(savedAlpha * opacity[layer]);
+                drawFaceEllipse(ctx, rig, az, el, rx * size[layer], ry * size[layer],
+                                rot, milk, 1.0, 1.0, 0.30);
+            }
+            ctx.setGlobalAlpha(savedAlpha);
+        };
+
+        auto paintBodyPatches = [&]() {
+            // Broad Holstein saddle over the top of the back, biased toward the
+            // cat's left flank (viewer's right when facing the cat).
+            softCap(bodyEF, {0.10, 0.96, 0.18}, 0.67, ink);
+            softCap(bodyEF, {0.26, 0.93, -0.18}, 0.67, ink);
+            softCap(bodyEF, {0.38, 0.78, -0.52}, 0.70, ink);
+            // Separate round cow spot on the left rump.
+            softCap(bodyEF, {0.88, 0.16, -0.46}, 0.86, ink);
+        };
+
+        auto paintHead = [&]() {
+            // Solid charcoal ears first; the pale muzzle and blaze go on the cap.
+            paintEarSolid(ctx, PART_EARL, ink);
+            paintEarSolid(ctx, PART_EARR, ink);
+            fillEllipsoidOutline(ctx, headEF, ink, 36);
+            // Tuxedo lower face: white muzzle, chin, cheeks and chest is already white.
+            softCap(headCapEF, {0.0, -0.58, 0.81}, 0.90, milk);
+            softCap(headCapEF, {0.0, -0.78, 0.62}, 0.86, milk);
+            // The classic upside-down white blaze between the eyes: wide at
+            // the nose bridge, narrowing to a point on the forehead.
+            softFace(0.0, 0.02, 4.8, 4.8, 0.0);
+            softFace(0.0, 0.34, 4.0, 7.5, 0.0);
+            softFace(0.0, 0.74, 1.35, 3.0, 0.0);
+        };
+
+        // Restore snowy white legs/lower paws after the dark saddle is painted.
+        auto paintCloserWhiteLegs = [&](double refDepth) {
+            ctx.setFillStyle(milk);
+            for (int idx = 0; idx < 4; ++idx) {
+                const auto& lg = rig.legs[idx];
+                Proj2 pawP = project(lg.paw);
+                Proj2 kneeP = project(lg.knee);
+                if (std::max(pawP.depth, kneeP.depth) <= refDepth + 1.5) continue;
+                int legMask = (1 << (idx + 1));
+                Vec3 aA = lerpV(lg.hip, lg.front ? rig.chest : rig.pelvis, 0.22);
+                Vec3 midK{lg.knee.x * 1.7 - (lg.hip.x + lg.paw.x) * 0.35,
+                          lg.knee.y * 1.7 - (lg.hip.y + lg.paw.y) * 0.35,
+                          lg.knee.z * 1.7 - (lg.hip.z + lg.paw.z) * 0.35};
+                int sStart = lg.front ? 3 : 4;
+                double r0 = lg.front ? 6.2 : 6.0;
+                double r1 = lg.front ? 5.6 : 5.4;
+                ctx.beginPath();
+                for (int s = sStart; s <= 6; ++s) {
+                    double t = static_cast<double>(s) / 6.0;
+                    Proj2 pt = project(bez(aA, midK, lg.paw, t));
+                    if (depthAt(pt.x, pt.y, legMask) > pt.depth + 2.2) continue;
+                    double rad = (1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.0;
+                    ctx.moveTo(pt.x + rad, pt.y);
+                    ctx.arc(pt.x, pt.y, rad, 0.0, TAU);
+                }
+                Proj2 fp = project(lg.foot);
+                if (depthAt(fp.x, fp.y, legMask) <= fp.depth + 2.2) {
+                    ctx.moveTo(fp.x + 5.5, fp.y);
+                    ctx.arc(fp.x, fp.y, 5.5, 0.0, TAU);
+                }
+                ctx.fill();
+            }
+        };
+
+        bool headInFront = (headEF.depth >= bodyEF.depth - 2.0);
+        if (!headInFront) paintHead();
+        paintBodyPatches();
+        paintCloserWhiteLegs(bodyEF.depth);
+        if (headInFront) paintHead();
+        paintCloserWhiteLegs(headEF.depth + 4.0);
+
+        // The whole tail is charcoal black, like the reference tuxedo cat.
+        static const std::pair<double, RGBA> tailStops[] = {
+            {0.0, RGBA::fromHex(0x1D1C1A)},
+            {1.0, RGBA::fromHex(0x1D1C1A)}
+        };
+        paintTailGradient(ctx, rig, tailStops, 2);
+    }
+
     void drawRagdollCoat(Canvas2D& ctx, const SolvedRig& rig, const CoatPalette& pal, bool hi) {
         static const std::pair<double, RGBA> tailStops[] = {
             {0.00, RGBA::fromHex(0xF6F2EB)},
@@ -2529,13 +2683,51 @@ private:
             double u = mix(mix(1.2, 0.0, S), -2.0, c);
             qA.reserve(E);
             double stretchX = mix(1.0, 1.04, std::max(c, 1.0 - S));
+            // 奶牛猫's reference face has a flatter, slightly slanted upper
+            // eyelid: widen the iris and lower the outer brow for a sultry look.
+            const double cowWide = pal.cowStyle ? 1.16 : 1.0;
+            const double cowTop = pal.cowStyle ? 0.70 : 1.0;
+            const double cowSlant = pal.cowStyle ? 0.18 : 0.0;
             for (int k = 0; k < E; ++k) {
                 double f = static_cast<double>(k) / E * TAU;
                 double v = std::sin(f);
-                qA.push_back(W.eval(std::cos(f) * I * stretchX,
-                                    u + I * ((v > 0 ? U * v : -m * v) - (v > 0 ? D * std::cos(f) * v : 0.0))));
+                qA.push_back(W.eval(std::cos(f) * I * stretchX * cowWide,
+                                    u + I * ((v > 0 ? U * v * cowTop : -m * v) -
+                                             (v > 0 ? D * std::cos(f) * v : 0.0)) +
+                                    side * std::cos(f) * I * cowSlant));
             }
-            if (pal.hasPupil && i <= 0.5) {
+            if (pal.cowStyle && i <= 0.5) {
+                int okCnt = 0;
+                for (const auto& pt : qA) if (pt.ok) ++okCnt;
+                if (okCnt > 5) {
+                    // 奶牛猫: lime-green iris, a dark vertical slit pupil and
+                    // a soft dark outline; the pupil follows the eye's look.
+                    ctx.setFillStyle(pal.eye);
+                    ctx.beginPath();
+                    bool first = true;
+                    for (const auto& pt : qA) {
+                        if (!pt.ok) continue;
+                        if (first) { ctx.moveTo(pt.u, pt.v); first = false; }
+                        else ctx.lineTo(pt.u, pt.v);
+                    }
+                    ctx.closePath();
+                    ctx.fill();
+                    ctx.setFillStyle(pal.pupil);
+                    ctx.beginPath();
+                    first = true;
+                    for (int k = 0; k < 24; ++k) {
+                        double a = static_cast<double>(k) / 24.0 * TAU;
+                        DecalPt pt = W.eval(std::cos(a) * eyeR * 0.25,
+                                            u + std::sin(a) * std::min(eyeR * 0.62, I * U * 0.70 * 0.88));
+                        if (!pt.ok) continue;
+                        if (first) { ctx.moveTo(pt.u, pt.v); first = false; }
+                        else ctx.lineTo(pt.u, pt.v);
+                    }
+                    ctx.closePath();
+                    ctx.fill();
+                }
+                ctx.setStrokeStyle(pal.lid);
+            } else if (pal.hasPupil && i <= 0.5) {
                 int okCnt = 0;
                 for (const auto& pt : qA) if (pt.ok) ++okCnt;
                 if (okCnt > 5) {

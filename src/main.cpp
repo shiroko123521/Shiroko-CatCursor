@@ -88,6 +88,7 @@ constexpr UINT IDM_PIN_CAT           = 1057;
 constexpr UINT IDM_HIDE_CAT          = 1058;
 constexpr UINT IDM_MUSIC_NOD         = 1059;
 constexpr UINT IDM_COAT_LUOXIAOHEI   = 1060;
+constexpr UINT IDM_COAT_COW          = 1062;
 constexpr UINT IDM_COLOR_BASE        = 1100; // 24 basic colors, IDs 1100..1123
 constexpr UINT IDM_FONT_SPACING_BASE = 1130; // 0=off, then 1..4 DIP
 constexpr UINT IDM_TASKBAR_TEXT_VISIBLE       = 1160;
@@ -2025,6 +2026,7 @@ struct App {
         if (c == "abyssinian") return cat::CatCoat::Abyssinian;
         if (c == "wolf")      return cat::CatCoat::Wolf;
         if (c == "luoxiaohei") return cat::CatCoat::LuoXiaohei;
+        if (c == "cow")        return cat::CatCoat::Cow;
         // "jianzhou" belonged to the pre-merge native build. The merged build
         // keeps the cats from 1.5.4.4, so old selections fall back to calico.
         return cat::CatCoat::Calico;
@@ -2040,6 +2042,7 @@ struct App {
             case cat::CatCoat::Abyssinian: return "abyssinian";
             case cat::CatCoat::Wolf:       return "wolf";
             case cat::CatCoat::LuoXiaohei: return "luoxiaohei";
+            case cat::CatCoat::Cow:         return "cow";
             default:                    return "calico";
         }
     }
@@ -2054,6 +2057,7 @@ struct App {
             case cat::CatCoat::Abyssinian: return L"abyssinian";
             case cat::CatCoat::Wolf:       return L"wolf";
             case cat::CatCoat::LuoXiaohei: return L"luoxiaohei";
+            case cat::CatCoat::Cow:         return L"cow";
             default:                    return L"calico";
         }
     }
@@ -2407,6 +2411,7 @@ struct App {
             addChoiceTo(coatMenu, IDM_COAT_ABYSSINIAN, L"阿比西尼亚猫", coat == cat::CatCoat::Abyssinian);
             addChoiceTo(coatMenu, IDM_COAT_WOLF, L"小蓝咪", coat == cat::CatCoat::Wolf);
             addChoiceTo(coatMenu, IDM_COAT_LUOXIAOHEI, L"罗小黑", coat == cat::CatCoat::LuoXiaohei);
+            addChoiceTo(coatMenu, IDM_COAT_COW, L"奶牛猫", coat == cat::CatCoat::Cow);
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(coatMenu), L"小猫种类");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -3821,6 +3826,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDM_COAT_ABYSSINIAN: g_app->changeCoat(cat::CatCoat::Abyssinian); redrawNow = true; break;
                     case IDM_COAT_WOLF:   g_app->changeCoat(cat::CatCoat::Wolf);   redrawNow = true; break;
                     case IDM_COAT_LUOXIAOHEI: g_app->changeCoat(cat::CatCoat::LuoXiaohei); redrawNow = true; break;
+                    case IDM_COAT_COW:         g_app->changeCoat(cat::CatCoat::Cow);         redrawNow = true; break;
                     case IDM_SIZE_SMALL:  g_app->sizeVal = 55;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
                     case IDM_SIZE_MEDIUM: g_app->sizeVal = 78;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
                     case IDM_SIZE_LARGE:  g_app->sizeVal = 116; g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
@@ -4139,6 +4145,13 @@ int runRenderSamples(const std::wstring& outDir) {
         {L"45_luoxiaohei_meow.png",   cat::CatCoat::LuoXiaohei, cat::ClipId::Meow, 0.35, -20 * cat::DEG, false},
         {L"46_luoxiaohei_idle.png",   cat::CatCoat::LuoXiaohei, cat::ClipId::Idle, 0.00, -10 * cat::DEG, false},
         {L"47_luoxiaohei_sleep.png",  cat::CatCoat::LuoXiaohei, cat::ClipId::Sleep, 0.35, -45 * cat::DEG, false},
+        {L"48_cow_frontL.png",        cat::CatCoat::Cow, cat::ClipId::Idle,    0.00, -45 * cat::DEG, false},
+        {L"49_cow_frontR.png",        cat::CatCoat::Cow, cat::ClipId::Idle,    0.15,  45 * cat::DEG, false},
+        {L"50_cow_back.png",          cat::CatCoat::Cow, cat::ClipId::Walk,    0.30, 145 * cat::DEG, false},
+        {L"51_cow_meow.png",          cat::CatCoat::Cow, cat::ClipId::Meow,    0.35, -20 * cat::DEG, false},
+        {L"52_cow_idle.png",          cat::CatCoat::Cow, cat::ClipId::Idle,    0.00, -10 * cat::DEG, false},
+        {L"53_cow_sleep.png",         cat::CatCoat::Cow, cat::ClipId::Sleep,   0.35, -45 * cat::DEG, false},
+        {L"54_cow_stretch.png",       cat::CatCoat::Cow, cat::ClipId::Stretch, 0.25, -45 * cat::DEG, false},
     };
 
     for (const auto& s : samples) {
@@ -4321,6 +4334,8 @@ int runSelfTest(HINSTANCE hInst) {
     app.coat = cat::CatCoat::Wolf;
     stepAt(p, "");
     app.coat = cat::CatCoat::LuoXiaohei;
+    stepAt(p, "");
+    app.coat = cat::CatCoat::Cow;
     stepAt(p, "");
 
     // Also verify calm/sleep state progression and motionTier() == 2
@@ -4887,8 +4902,10 @@ int runSelfTest(HINSTANCE hInst) {
 
     bool legacyOk = true;
     {
-        if (companion::CatCount != 9 || companion::defaultName(8) != L"罗小黑" ||
-            companion::coatIndex(cat::CatCoat::LuoXiaohei) != 8) legacyOk = false;
+        if (companion::CatCount != 10 || companion::defaultName(8) != L"罗小黑" ||
+            companion::coatIndex(cat::CatCoat::LuoXiaohei) != 8 ||
+            companion::defaultName(9) != L"奶牛猫" ||
+            companion::coatIndex(cat::CatCoat::Cow) != 9) legacyOk = false;
         std::wstring legacyPath = getExeDir() + L"\\build\\selftest_legacy_old.txt";
         std::wstring currentPath = getExeDir() + L"\\build\\selftest_legacy_current.txt";
         std::wstring freshPath = getExeDir() + L"\\build\\selftest_legacy_fresh.txt";
