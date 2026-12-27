@@ -103,9 +103,19 @@ constexpr UINT IDM_TASKBAR_TEXT_BG_TRANSPARENT = 1171;
 constexpr UINT IDM_TASKBAR_TEXT_COLOR_BASE    = 1240; // 24 solid background colors
 constexpr UINT IDM_CAT_DISTANCE_BASE          = 1300; // cat-to-cursor distance presets
 constexpr int kCursorDistanceValues[]         = {0, 20, 40, 60, 80, 100, 120, 140};
+constexpr UINT IDM_SLEEP_CANCELLED            = 1061;
+constexpr UINT IDM_SLEEP_DELAY_BASE           = 1320;
+constexpr int kSleepDelayValues[]             = {5, 15, 30, 60, 120, 300, 600}; // seconds
 
 bool isCursorDistanceOption(int value) {
     for (int option : kCursorDistanceValues) {
+        if (option == value) return true;
+    }
+    return false;
+}
+
+bool isSleepDelayOption(int value) {
+    for (int option : kSleepDelayValues) {
         if (option == value) return true;
     }
     return false;
@@ -1955,6 +1965,8 @@ struct App {
     bool hideCat = false;
     bool musicNodEnabled = false;
     musicnod::MusicNod musicNod;
+    int sleepDelay = 5; // seconds from pointer stillness until Sleep
+    bool sleepCancelled = false; // "取消小猫睡觉": stay awake at Sit
     // Long-press companion time: disabled since 1.1.12 (kept for old data /
     // internal self-test coverage; the menu toggle and preference loading are gone).
     bool longPressTime = false;
@@ -2102,6 +2114,14 @@ struct App {
         if (f >> musicNodSetting && (musicNodSetting == 0 || musicNodSetting == 1)) {
             musicNodEnabled = musicNodSetting != 0;
         }
+        int sleepDelaySetting = 5;
+        if (f >> sleepDelaySetting && isSleepDelayOption(sleepDelaySetting)) {
+            sleepDelay = sleepDelaySetting;
+        }
+        int sleepCancelledSetting = 0;
+        if (f >> sleepCancelledSetting && (sleepCancelledSetting == 0 || sleepCancelledSetting == 1)) {
+            sleepCancelled = sleepCancelledSetting != 0;
+        }
         return true;
     }
 
@@ -2118,7 +2138,9 @@ struct App {
           << 0 << "\n" // line 10: retired long-press companion time switch
           << (hideCat ? 1 : 0) << "\n" // 1.1.12 "隐藏小猫"
           << cursorDistance << "\n" // 1.1.15 cat-to-cursor distance (DIP, 0 = off)
-          << (musicNodEnabled ? 1 : 0) << "\n"; // 1.1.16 nod to music (music apps only)
+          << (musicNodEnabled ? 1 : 0) << "\n" // 1.1.16 nod to music (music apps only)
+          << sleepDelay << "\n" // 1.0.4 seconds of pointer stillness before Sleep
+          << (sleepCancelled ? 1 : 0) << "\n"; // 1.0.4 cancel sleeping (stay awake at Sit)
         f.flush();
         return f.good();
     }
@@ -2162,6 +2184,14 @@ struct App {
             musicNodEnabled = (v != 0);
             anyLoaded = true;
         }
+        if (readDword(L"SleepDelay", v) && isSleepDelayOption(static_cast<int>(v))) {
+            sleepDelay = static_cast<int>(v);
+            anyLoaded = true;
+        }
+        if (readDword(L"SleepCancelled", v) && v <= 1) {
+            sleepCancelled = (v != 0);
+            anyLoaded = true;
+        }
         if (!readDword(L"CursorPackVersion", v) || v < 1) {
             cursorStyle = cat::CursorStyle::LegacyPack;
         }
@@ -2192,6 +2222,8 @@ struct App {
         writeDword(L"HideCat", hideCat ? 1u : 0u);
         writeDword(L"CursorDistance", static_cast<DWORD>(cursorDistance));
         writeDword(L"MusicNod", musicNodEnabled ? 1u : 0u);
+        writeDword(L"SleepDelay", static_cast<DWORD>(sleepDelay));
+        writeDword(L"SleepCancelled", sleepCancelled ? 1u : 0u);
         writeDword(L"LongPressTime", 0u); // retired in 1.1.12
         writeDword(L"CursorPackVersion", 1u);
         RegCloseKey(key);
@@ -2391,6 +2423,19 @@ struct App {
                             label.c_str(), cursorDistance == value);
             }
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(distanceMenu), L"小猫距离光标");
+        }
+        AppendMenuW(menu, MF_STRING | (sleepCancelled ? MF_CHECKED : MF_UNCHECKED),
+                    IDM_SLEEP_CANCELLED, L"取消小猫睡觉");
+        HMENU sleepDelayMenu = CreatePopupMenu();
+        if (sleepDelayMenu) {
+            for (size_t i = 0; i < std::size(kSleepDelayValues); ++i) {
+                int value = kSleepDelayValues[i];
+                std::wstring label = (value < 60) ? (std::to_wstring(value) + L" 秒")
+                                                   : (std::to_wstring(value / 60) + L" 分钟");
+                addChoiceTo(sleepDelayMenu, IDM_SLEEP_DELAY_BASE + static_cast<UINT>(i),
+                            label.c_str(), sleepDelay == value);
+            }
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sleepDelayMenu), L"小猫睡觉时间");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         addChoice(IDM_PIN_CAT, L"固定小猫", pinned);
@@ -2608,6 +2653,8 @@ struct App {
         if (!ctrl) {
             ctrl = std::make_unique<cat::CatController>(dipX, cursorTargetY(dipY), sizeVal / 100.0, false);
             ctrl->setBounds(viewW, viewH);
+            ctrl->setSleepDelaySeconds(sleepDelay);
+            ctrl->setSleepCancelled(sleepCancelled);
             lastTickMs = now - 16.0;
         }
     }
@@ -3944,6 +3991,12 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_app->savePrefs();
                         redrawNow = true;
                         break;
+                    case IDM_SLEEP_CANCELLED:
+                        g_app->sleepCancelled = !g_app->sleepCancelled;
+                        if (g_app->ctrl) g_app->ctrl->setSleepCancelled(g_app->sleepCancelled);
+                        g_app->savePrefs();
+                        redrawNow = true;
+                        break;
                     case IDM_AUTOSTART:
                         if (!setAutoStart(!isAutoStartEnabled()))
                             MessageBoxW(hwnd, L"设置开机自启动失败（注册表写入被拒绝）。", L"CatCursor", MB_OK | MB_ICONWARNING);
@@ -3958,6 +4011,12 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (code >= IDM_CAT_DISTANCE_BASE &&
                             code < IDM_CAT_DISTANCE_BASE + static_cast<UINT>(std::size(kCursorDistanceValues))) {
                             g_app->setCursorDistance(kCursorDistanceValues[code - IDM_CAT_DISTANCE_BASE]);
+                            redrawNow = true;
+                        } else if (code >= IDM_SLEEP_DELAY_BASE &&
+                                   code < IDM_SLEEP_DELAY_BASE + static_cast<UINT>(std::size(kSleepDelayValues))) {
+                            g_app->sleepDelay = kSleepDelayValues[code - IDM_SLEEP_DELAY_BASE];
+                            if (g_app->ctrl) g_app->ctrl->setSleepDelaySeconds(g_app->sleepDelay);
+                            g_app->savePrefs();
                             redrawNow = true;
                         } else if (g_app->companionReady && code >= IDM_COLOR_BASE && code < IDM_COLOR_BASE + 24) {
                             g_app->companion.setPaletteColor(static_cast<int>(code - IDM_COLOR_BASE));
@@ -4457,6 +4516,8 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->pinned = true;
         wApp->hideCat = true;
         wApp->musicNodEnabled = true;
+        wApp->sleepDelay = 60;
+        wApp->sleepCancelled = true;
         wApp->longPressTime = false;
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
@@ -4470,7 +4531,9 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->pinned != wApp->pinned || rFile->hideCat != wApp->hideCat ||
             rFile->longPressTime != wApp->longPressTime ||
             rFile->cursorDistance != wApp->cursorDistance ||
-            rFile->musicNodEnabled != wApp->musicNodEnabled) {
+            rFile->musicNodEnabled != wApp->musicNodEnabled ||
+            rFile->sleepDelay != wApp->sleepDelay ||
+            rFile->sleepCancelled != wApp->sleepCancelled) {
             prefsOk = false;
         }
         DeleteFileW(tmpPref.c_str());
@@ -4484,10 +4547,51 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->pinned != wApp->pinned || rReg->hideCat != wApp->hideCat ||
             rReg->longPressTime != wApp->longPressTime ||
             rReg->cursorDistance != wApp->cursorDistance ||
-            rReg->musicNodEnabled != wApp->musicNodEnabled) {
+            rReg->musicNodEnabled != wApp->musicNodEnabled ||
+            rReg->sleepDelay != wApp->sleepDelay ||
+            rReg->sleepCancelled != wApp->sleepCancelled) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
+    }
+
+    // Verify the sleep delay presets and the one-click "取消小猫睡觉" switch.
+    bool sleepControlOk = true;
+    {
+        cat::CatController sc(500.0, 400.0, 0.78, false);
+        sc.setBounds(2560.0, 1440.0);
+        sc.setSleepDelaySeconds(30.0);
+        double st = 2000.0;
+        int sleepAt = -1;
+        for (int i = 1; i <= 2000; ++i) {
+            st += 16.0;
+            const auto& out = sc.update(0.016, st);
+            if (std::strcmp(out.state, "sleep") == 0) { sleepAt = i * 16; break; }
+        }
+        if (sleepAt < 29800 || sleepAt > 30200) sleepControlOk = false;
+
+        sc.setSleepCancelled(true);
+        bool sawWake = false, stayedAwake = true, sawSit = false;
+        for (int i = 1; i <= 3000; ++i) {
+            st += 16.0;
+            const auto& out = sc.update(0.016, st);
+            if (i < 40 && std::strcmp(out.state, "wake") == 0) sawWake = true;
+            if (i > 5 && (std::strcmp(out.state, "sleep") == 0 || std::strcmp(out.state, "lieDown") == 0)) {
+                stayedAwake = false;
+            }
+            if (std::strcmp(out.state, "sit") == 0) sawSit = true;
+        }
+        if (!sawWake || !stayedAwake || !sawSit) sleepControlOk = false;
+
+        sc.setSleepDelaySeconds(5.0);
+        sc.setSleepCancelled(false);
+        int resumedSleepAt = -1;
+        for (int i = 1; i <= 500; ++i) {
+            st += 16.0;
+            const auto& out = sc.update(0.016, st);
+            if (std::strcmp(out.state, "sleep") == 0) { resumedSleepAt = i * 16; break; }
+        }
+        if (resumedSleepAt < 4800 || resumedSleepAt > 5200) sleepControlOk = false;
     }
 
     // Verify responsive dizzy triggers (both fast circle swirl & relaxed back-and-forth flick) + resize tug (Issue #8)
@@ -4940,6 +5044,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " pin_ok=" << (pinOk ? "true" : "false")
         << " cursor_distance_ok=" << (cursorDistanceOk ? "true" : "false")
         << " music_nod_ok=" << (musicNodOk ? "true" : "false")
+        << " sleep_control_ok=" << (sleepControlOk ? "true" : "false")
         << " time_ok=" << (timeOk ? "true" : "false")
         << " fonts_ok=" << (fontsOk ? "true" : "false")
         << " fonts_loaded=" << loadedBundledFonts
@@ -4956,7 +5061,7 @@ int runSelfTest(HINSTANCE hInst) {
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
         !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !pinOk || !timeOk ||
         !fontsOk || !taskbarTextOk || !legacyOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
-        !musicNodOk) return 3;
+        !musicNodOk || !sleepControlOk) return 3;
     return 0;
 }
 

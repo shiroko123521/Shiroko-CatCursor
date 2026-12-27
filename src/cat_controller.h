@@ -257,6 +257,26 @@ public:
         }
     }
 
+    // "取消小猫睡觉": when enabled the quiet-rest sequence stops at Sit and
+    // never enters LieDown/Sleep. Enabling it while the cat is already asleep
+    // wakes it right away; disabling it starts a fresh idle countdown.
+    void setSleepCancelled(bool cancelled) {
+        if (sleepCancelled_ == cancelled) return;
+        sleepCancelled_ = cancelled;
+        if (cancelled) {
+            if (pA_.name == ClipId::LieDown || pA_.name == ClipId::Sleep) wakeUp(true);
+        } else if (pA_.name == ClipId::Idle || pA_.name == ClipId::Sit) {
+            XA_ = 0.0;
+        }
+    }
+
+    // Seconds of pointer stillness before curling up to sleep. The lead time
+    // of the LieDown clip is subtracted so Sleep begins at this many seconds.
+    void setSleepDelaySeconds(double seconds) {
+        if (!(seconds > 0.0) || !std::isfinite(seconds)) return;
+        sleepDelay_ = clamp(seconds, 5.0, 3600.0);
+    }
+
     // Trigger clip for self-test / demo
     void trigger(ClipId id) {
         if (mA_.active && mA_.until < 1e29) drop();
@@ -390,7 +410,7 @@ public:
                 wakeUp(U > 26.0 || S > 260.0 || mq_);
             } else if (pA_.name == ClipId::LieDown && pA_.t >= 1.0) {
                 switchState(ClipId::Sleep, 0.05);
-            } else if (pA_.name == ClipId::Sit && XA_ > 2.2) {
+            } else if (pA_.name == ClipId::Sit && !sleepCancelled_ && XA_ > sleepLieDownThreshold()) {
                 switchState(ClipId::LieDown, 0.12, sitAt_);
             }
         } else if (pA_.name == ClipId::Loading) {
@@ -776,6 +796,11 @@ private:
     static inline double softSat(double x, double lim) { return lim * std::tanh(x / lim); }
     static inline bool isTrick(ClipId c) { return c == ClipId::SpinFall || c == ClipId::Purr360; }
     static inline bool isRestClip(ClipId c) { return c == ClipId::Sit || c == ClipId::LieDown || c == ClipId::Sleep; }
+
+    double sleepLieDownThreshold() const {
+        double lead = (1.0 - sitAt_) * CatClips::instance().meta(ClipId::LieDown).duration;
+        return std::max(1.05, sleepDelay_ - std::max(0.05, lead));
+    }
 
     inline double wq(double x) const { return x / GA_; }
     inline double Bq(double y) const { return y / (GA_ * DV); }
@@ -1532,6 +1557,8 @@ private:
 
     // Animation state machine
     double rq_ = 0.0, WA_ = 0.0, vA_ = 0.0, jq_ = 0.0, YA_ = 0.0, vq_ = 0.0, hq_ = 0.0, oq_ = 0.0, XA_ = 0.0, FA_ = 0.0;
+    double sleepDelay_ = 5.0;
+    bool sleepCancelled_ = false;
     ClipId nA_ = ClipId::Idle;
     struct { double x = 0, y = 0; } Sq_{0, 0};
     struct { ClipId name = ClipId::Idle; double t = 0, hx = 0, hz = 0, len = 40, farTime = 0, v = 0, sum = 0; bool hasH = false, full = false; } pA_;
