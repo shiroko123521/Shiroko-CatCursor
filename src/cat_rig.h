@@ -1850,8 +1850,7 @@ private:
 
         // Re-paint white lower socks & paws using per-point depth testing so rear legs never cut ugly holes
         // into the torso's calico/tabby rump patches or flicker in depth during walk/run/back views (Issue #8).
-        auto paintCloserWhiteLegs = [&](double refDepth) {
-            ctx.setFillStyle(colWhite);
+        auto paintCloserWhiteLegs = [&](double refDepth, bool foreground = false) {
             for (int idx = 0; idx < 4; ++idx) {
                 const auto& lg = rig.legs[idx];
                 Proj2 pawP = project(lg.paw);
@@ -1867,20 +1866,37 @@ private:
                 int sStart = lg.front ? 3 : 4;
                 double r0 = lg.front ? 6.2 : 6.0;
                 double r1 = lg.front ? 5.6 : 5.4;
-                ctx.beginPath();
-                for (int s = sStart; s <= 6; ++s) {
-                    double t = static_cast<double>(s) / 6.0;
-                    Proj2 pt = project(bez(aA, midK, lg.paw, t));
-                    if (depthAt(pt.x, pt.y, legMask) > pt.depth + 2.2) continue;
-                    double rad = (1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.0;
-                    ctx.moveTo(pt.x + rad, pt.y);
-                    ctx.arc(pt.x, pt.y, rad, 0.0, TAU);
+                auto buildSock = [&]() {
+                    ctx.beginPath();
+                    for (int s = sStart; s <= 6; ++s) {
+                        double t = static_cast<double>(s) / 6.0;
+                        Proj2 pt = project(bez(aA, midK, lg.paw, t));
+                        if (depthAt(pt.x, pt.y, legMask) > pt.depth + 2.2) continue;
+                        double rad = (1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.0;
+                        ctx.moveTo(pt.x + rad, pt.y);
+                        ctx.arc(pt.x, pt.y, rad, 0.0, TAU);
+                    }
+                    Proj2 fp = project(lg.foot);
+                    if (depthAt(fp.x, fp.y, legMask) <= fp.depth + 2.2) {
+                        ctx.moveTo(fp.x + 5.5, fp.y);
+                        ctx.arc(fp.x, fp.y, 5.5, 0.0, TAU);
+                    }
+                };
+                if (foreground) {
+                    // Paws that pass in front of the head get a soft contact
+                    // shadow + brighter glove so the overlap reads as real
+                    // depth, not as a flat patch on white chest fur.
+                    ctx.save();
+                    ctx.translate(0.85, 1.15);
+                    ctx.setFillStyle(RGBA::fromHex(0xD8CFC1, 170));
+                    buildSock();
+                    ctx.fill();
+                    ctx.restore();
+                    ctx.setFillStyle(RGBA::fromHex(0xF8F5EF));
+                } else {
+                    ctx.setFillStyle(colWhite);
                 }
-                Proj2 fp = project(lg.foot);
-                if (depthAt(fp.x, fp.y, legMask) <= fp.depth + 2.2) {
-                    ctx.moveTo(fp.x + 5.5, fp.y);
-                    ctx.arc(fp.x, fp.y, 5.5, 0.0, TAU);
-                }
+                buildSock();
                 ctx.fill();
             }
         };
@@ -1935,7 +1951,7 @@ private:
         if (headInFrontOfBody) paintHeadAndEars();
         if (tailInFrontOfBody && tailInFrontOfHead) paintTailPatches();
 
-        paintCloserWhiteLegs(headEF.depth + 4.0);
+        paintCloserWhiteLegs(headEF.depth + 4.0, true);
     }
 
     struct DecalPt { double u, v, f; bool ok; };
@@ -2203,8 +2219,7 @@ private:
         };
 
         // Restore snowy white legs/lower paws after the dark saddle is painted.
-        auto paintCloserWhiteLegs = [&](double refDepth) {
-            ctx.setFillStyle(milk);
+        auto paintCloserWhiteLegs = [&](double refDepth, bool foreground = false) {
             for (int idx = 0; idx < 4; ++idx) {
                 const auto& lg = rig.legs[idx];
                 Proj2 pawP = project(lg.paw);
@@ -2218,20 +2233,34 @@ private:
                 int sStart = lg.front ? 3 : 4;
                 double r0 = lg.front ? 6.2 : 6.0;
                 double r1 = lg.front ? 5.6 : 5.4;
-                ctx.beginPath();
-                for (int s = sStart; s <= 6; ++s) {
-                    double t = static_cast<double>(s) / 6.0;
-                    Proj2 pt = project(bez(aA, midK, lg.paw, t));
-                    if (depthAt(pt.x, pt.y, legMask) > pt.depth + 2.2) continue;
-                    double rad = (1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.0;
-                    ctx.moveTo(pt.x + rad, pt.y);
-                    ctx.arc(pt.x, pt.y, rad, 0.0, TAU);
+                auto buildSock = [&]() {
+                    ctx.beginPath();
+                    for (int s = sStart; s <= 6; ++s) {
+                        double t = static_cast<double>(s) / 6.0;
+                        Proj2 pt = project(bez(aA, midK, lg.paw, t));
+                        if (depthAt(pt.x, pt.y, legMask) > pt.depth + 2.2) continue;
+                        double rad = (1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.0;
+                        ctx.moveTo(pt.x + rad, pt.y);
+                        ctx.arc(pt.x, pt.y, rad, 0.0, TAU);
+                    }
+                    Proj2 fp = project(lg.foot);
+                    if (depthAt(fp.x, fp.y, legMask) <= fp.depth + 2.2) {
+                        ctx.moveTo(fp.x + 5.5, fp.y);
+                        ctx.arc(fp.x, fp.y, 5.5, 0.0, TAU);
+                    }
+                };
+                if (foreground) {
+                    ctx.save();
+                    ctx.translate(0.85, 1.15);
+                    ctx.setFillStyle(RGBA::fromHex(0xC8C0B3, 150));
+                    buildSock();
+                    ctx.fill();
+                    ctx.restore();
+                    ctx.setFillStyle(RGBA::fromHex(0xFFFFFF));
+                } else {
+                    ctx.setFillStyle(milk);
                 }
-                Proj2 fp = project(lg.foot);
-                if (depthAt(fp.x, fp.y, legMask) <= fp.depth + 2.2) {
-                    ctx.moveTo(fp.x + 5.5, fp.y);
-                    ctx.arc(fp.x, fp.y, 5.5, 0.0, TAU);
-                }
+                buildSock();
                 ctx.fill();
             }
         };
@@ -2241,7 +2270,7 @@ private:
         paintBodyPatches();
         paintCloserWhiteLegs(bodyEF.depth);
         if (headInFront) paintHead();
-        paintCloserWhiteLegs(headEF.depth + 4.0);
+        paintCloserWhiteLegs(headEF.depth + 4.0, true);
 
         // The whole tail is charcoal black, like the reference tuxedo cat.
         static const std::pair<double, RGBA> tailStops[] = {
@@ -2649,8 +2678,13 @@ private:
         for (double side : {1.0, -1.0}) {
             auto W = makeDecal(rig, side * eyeAz + clamp(G.lookX, -1.0, 1.0) * 0.09,
                                eyeEl + clamp(G.lookY, -1.0, 1.0) * 0.09);
-            double b = smooth(W.eval(0, 0).f, 0.08, 0.26);
+            auto eyeCenter = W.eval(0, 0);
+            double b = smooth(eyeCenter.f, 0.08, 0.26);
             if (b <= 0.0) continue;
+            // A closed-eyelid line is a single small sleep glyph: when a nearer
+            // paw covers its center, the whole glyph is behind that paw. Do not
+            // leak leftover fragments around the paw's edge.
+            if (a < 0.05 && !eyeCenter.ok) continue;
             ctx.setGlobalAlpha(baseAlpha * b);
             std::vector<DecalPt> qA;
             double i = std::max(c, 1.0 - smooth(a, 0.3, 0.55));

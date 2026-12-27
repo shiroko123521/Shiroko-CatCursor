@@ -7,6 +7,7 @@
 #include <cmath>
 #include <deque>
 #include <optional>
+#include <random>
 #include <vector>
 
 namespace cat {
@@ -195,7 +196,7 @@ public:
         if (pA_.name == ClipId::SpinFall) return;
         loud = clamp(loud, 0.0, 1.0);
         XA_ = 0.0; FA_ = 0.0; Sq_ = {RA_.x, RA_.y};
-        if (pA_.name == ClipId::LieDown || pA_.name == ClipId::Sleep || pA_.name == ClipId::Wake) {
+        if (pA_.name == ClipId::LieDown || isSleepClip(pA_.name) || pA_.name == ClipId::Wake) {
             switchState(ClipId::Idle, 0.16);
             WA_ = 0.0; nA_ = ClipId::Idle;
         }
@@ -264,7 +265,7 @@ public:
         if (sleepCancelled_ == cancelled) return;
         sleepCancelled_ = cancelled;
         if (cancelled) {
-            if (pA_.name == ClipId::LieDown || pA_.name == ClipId::Sleep) wakeUp(true);
+            if (pA_.name == ClipId::LieDown || isSleepClip(pA_.name)) wakeUp(true);
         } else if (pA_.name == ClipId::Idle || pA_.name == ClipId::Sit) {
             XA_ = 0.0;
         }
@@ -276,6 +277,8 @@ public:
         if (!(seconds > 0.0) || !std::isfinite(seconds)) return;
         sleepDelay_ = clamp(seconds, 5.0, 3600.0);
     }
+    void seedSleepRandom(uint32_t seed) { sleepRng_.seed(seed); }
+    int chosenSleepPoseIndex() const { return sleepTarget_; }
 
     // Trigger clip for self-test / demo
     void trigger(ClipId id) {
@@ -311,14 +314,14 @@ public:
         }
     }
 
-    // Adaptive target frame rate hint: 0=active full refresh, 1=gentle transition (60Hz), 2=calm sit/sleep/idle (30Hz)
+    // Adaptive target frame rate hint: 0=active full refresh, 1=gentle transition (30Hz), 2=calm sit/sleep/idle (15Hz)
     int motionTier() const {
-        if ((pA_.name == ClipId::Sleep || pA_.name == ClipId::Sit || (pA_.name == ClipId::Idle && nA_ == ClipId::Idle)) &&
+        if ((isSleepClip(pA_.name) || pA_.name == ClipId::Sit || (pA_.name == ClipId::Idle && nA_ == ClipId::Idle)) &&
             !j_.active && !mA_.active && !tq_.active && !w_.active && !Z_.active && !dq_.active &&
             std::fabs(V_) < 0.1 && rq_ < 2.0 && lV_ >= bA_.until) {
             return 2;
         }
-        if ((pA_.name == ClipId::LieDown || pA_.name == ClipId::Sit || pA_.name == ClipId::Sleep) &&
+        if (isRestClip(pA_.name) &&
             !j_.active && !mA_.active && !w_.active && std::fabs(V_) < 0.5 && rq_ < 5.0) {
             return 1;
         }
@@ -338,7 +341,7 @@ public:
         double S = std::hypot(E.first, E.second);
         double U = std::hypot(RA_.x - Sq_.x, RA_.y - Sq_.y);
         XA_ += dt;
-        double m = std::max(FA_, (pA_.name == ClipId::Sleep || pA_.name == ClipId::LieDown) ? 5.0 : (isRestClip(pA_.name) ? 3.5 : 2.5));
+        double m = std::max(FA_, (isSleepClip(pA_.name) || pA_.name == ClipId::LieDown) ? 5.0 : (isRestClip(pA_.name) ? 3.5 : 2.5));
         bool D = (U > m);
 
         if (shakeRes_.n > 0 && lV_ - d_ > 350.0) shakeRes_ = {};
@@ -409,8 +412,10 @@ public:
             if (D || (mq_ && !j_.active)) {
                 wakeUp(U > 26.0 || S > 260.0 || mq_);
             } else if (pA_.name == ClipId::LieDown && pA_.t >= 1.0) {
-                switchState(ClipId::Sleep, 0.05);
+                switchState(sleepClipAt(sleepTarget_), 0.05);
             } else if (pA_.name == ClipId::Sit && !sleepCancelled_ && XA_ > sleepLieDownThreshold()) {
+                sleepTarget_ = static_cast<int>(sleepRng_() % CatClips::SLEEP_POSE_COUNT);
+                sleepWakeFromPose_ = false;
                 switchState(ClipId::LieDown, 0.12, sitAt_);
             }
         } else if (pA_.name == ClipId::Loading) {
@@ -600,6 +605,10 @@ public:
         } else if (kA_ && isTrick(KA)) {
             pose = clips.eval(KA, KA == ClipId::SpinFall ? 0.74 : 0.5);
             if (KA == ClipId::Purr360) pose.root.yaw = 0.0;
+        } else if (KA == ClipId::LieDown) {
+            pose = clips.evalSleepEnter(sleepTarget_, std::min(1.0, pA_.t));
+        } else if (KA == ClipId::Wake && sleepWakeFromPose_) {
+            pose = clips.evalSleepWake(sleepWakeSource_, std::min(1.0, pA_.t));
         } else {
             double pt = clips.meta(KA).loop ? frac(pA_.t) : std::min(1.0, pA_.t);
             pose = clips.eval(KA, pt, q_);
@@ -725,7 +734,7 @@ public:
         Xq_ = Nq_;
         Lq_ = dt;
 
-        nV_ = (KA == ClipId::Sleep || KA == ClipId::SpinFall || KA == ClipId::Purr360) ? pose.fx.phase : frac(nV_ + dt * 0.35);
+        nV_ = (isSleepClip(KA) || KA == ClipId::SpinFall || KA == ClipId::Purr360) ? pose.fx.phase : frac(nV_ + dt * 0.35);
         pose.fx.phase = nV_;
         if (KA == ClipId::SpinFall) SV_ = pose.eyes.phase;
         else pose.eyes.phase = SV_;
@@ -795,7 +804,24 @@ private:
     static inline double frac(double x) { return x - std::floor(x); }
     static inline double softSat(double x, double lim) { return lim * std::tanh(x / lim); }
     static inline bool isTrick(ClipId c) { return c == ClipId::SpinFall || c == ClipId::Purr360; }
-    static inline bool isRestClip(ClipId c) { return c == ClipId::Sit || c == ClipId::LieDown || c == ClipId::Sleep; }
+    static inline bool isSleepPose(ClipId c) {
+        return c == ClipId::Sleep || c == ClipId::SleepPancake || c == ClipId::SleepLoaf ||
+               c == ClipId::SleepSphinx;
+    }
+    static inline int sleepPoseIndex(ClipId c) {
+        if (c == ClipId::SleepPancake) return 0;
+        if (c == ClipId::SleepLoaf) return 1;
+        if (c == ClipId::SleepSphinx) return 2;
+        return 3;
+    }
+    static inline ClipId sleepClipAt(int idx) {
+        static constexpr ClipId poses[] = {
+            ClipId::SleepPancake, ClipId::SleepLoaf, ClipId::SleepSphinx, ClipId::Sleep
+        };
+        return poses[((idx % CatClips::SLEEP_POSE_COUNT) + CatClips::SLEEP_POSE_COUNT) % CatClips::SLEEP_POSE_COUNT];
+    }
+    static inline bool isSleepClip(ClipId c) { return isSleepPose(c); }
+    static inline bool isRestClip(ClipId c) { return c == ClipId::Sit || c == ClipId::LieDown || isSleepClip(c); }
 
     double sleepLieDownThreshold() const {
         double lead = (1.0 - sitAt_) * CatClips::instance().meta(ClipId::LieDown).duration;
@@ -1114,13 +1140,20 @@ private:
 
     void wakeUp(bool fast) {
         ClipId I = pA_.name;
+        bool fromSleepPose = isSleepPose(I);
+        if (fromSleepPose) {
+            sleepWakeSource_ = sleepPoseIndex(I);
+            sleepWakeFromPose_ = true;
+        } else if (I == ClipId::LieDown) {
+            sleepWakeFromPose_ = false;
+        }
         auto toIdle = [&](double dur) { switchState(ClipId::Idle, dur); nA_ = ClipId::Idle; WA_ = 0.0; };
         if (I == ClipId::Sit || I == ClipId::Loading || I == ClipId::Roll || (I == ClipId::LieDown && pA_.t < sitAt_ + 0.12)) {
             toIdle(0.17);
         } else if (I == ClipId::Purr360) {
             toIdle(0.14);
-        } else if (I == ClipId::LieDown || I == ClipId::Sleep) {
-            switchState(ClipId::Wake, I == ClipId::Sleep ? 0.05 : 0.12);
+        } else if (I == ClipId::LieDown || fromSleepPose) {
+            switchState(ClipId::Wake, fromSleepPose ? 0.05 : 0.12);
             pA_.full = !fast;
             if (fast && !kA_) hq_ = 1.0;
         } else if (I == ClipId::Wake && fast && pA_.full) {
@@ -1145,7 +1178,7 @@ private:
 
     void enterRest(ClipId id) {
         zA_.reset();
-        XA_ = (id == ClipId::Sleep) ? 2.2 : 1.0;
+        XA_ = isSleepClip(id) ? 2.2 : 1.0;
         switchState(id, id == ClipId::LieDown ? 0.16 : 0.32);
     }
 
@@ -1559,6 +1592,10 @@ private:
     double rq_ = 0.0, WA_ = 0.0, vA_ = 0.0, jq_ = 0.0, YA_ = 0.0, vq_ = 0.0, hq_ = 0.0, oq_ = 0.0, XA_ = 0.0, FA_ = 0.0;
     double sleepDelay_ = 5.0;
     bool sleepCancelled_ = false;
+    std::mt19937 sleepRng_{std::random_device{}()};
+    int sleepTarget_ = 3;       // pose picked for this nap, fixed until waking
+    int sleepWakeSource_ = 3;   // pose to use as the start of the wake transition
+    bool sleepWakeFromPose_ = false;
     ClipId nA_ = ClipId::Idle;
     struct { double x = 0, y = 0; } Sq_{0, 0};
     struct { ClipId name = ClipId::Idle; double t = 0, hx = 0, hz = 0, len = 40, farTime = 0, v = 0, sum = 0; bool hasH = false, full = false; } pA_;

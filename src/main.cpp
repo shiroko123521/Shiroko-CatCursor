@@ -9,6 +9,7 @@
 #endif
 
 #include <windows.h>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <psapi.h>
 
@@ -19,7 +20,7 @@
 #include "cat_controller.h"
 #include "yarn.h"
 #include "laser.h"
-#include "companion.h"
+#include "taskbar_helpers.h"
 #include "audio_nod.h"
 
 #include <algorithm>
@@ -77,9 +78,6 @@ constexpr UINT IDM_YARN_HIDE_FILE    = 1041;
 constexpr UINT IDM_YARN_OFF          = 1042;
 constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
-constexpr UINT IDM_COMPANION_VISIBLE = 1050;
-constexpr UINT IDM_COMPANION_LOCKED  = 1051;
-constexpr UINT IDM_COMPANION_NAME    = 1053;
 constexpr UINT IDM_TRAY_SETTINGS     = 1056;
 constexpr UINT IDM_PIN_CAT           = 1057;
 constexpr UINT IDM_HIDE_CAT          = 1058;
@@ -102,6 +100,8 @@ constexpr int kCursorDistanceValues[]         = {0, 20, 40, 60, 80, 100, 120, 14
 constexpr UINT IDM_SLEEP_CANCELLED            = 1061;
 constexpr UINT IDM_SLEEP_DELAY_BASE           = 1320;
 constexpr int kSleepDelayValues[]             = {5, 15, 30, 60, 120, 300, 600}; // seconds
+constexpr UINT IDM_CAT_OPACITY_BASE           = 1340;
+constexpr int kCatOpacityValues[]             = {100, 90, 80, 70, 60, 50, 40, 30, 20, 10};
 
 bool isCursorDistanceOption(int value) {
     for (int option : kCursorDistanceValues) {
@@ -112,6 +112,12 @@ bool isCursorDistanceOption(int value) {
 
 bool isSleepDelayOption(int value) {
     for (int option : kSleepDelayValues) {
+        if (option == value) return true;
+    }
+    return false;
+}
+bool isCatOpacityOption(int value) {
+    for (int option : kCatOpacityValues) {
         if (option == value) return true;
     }
     return false;
@@ -273,7 +279,7 @@ int loadBundledFonts() {
     return loaded;
 }
 
-// Find a data file (companion.txt or taskbar-text.txt) from previous CatCursor
+// Find a data file (taskbar-text.txt) from previous CatCursor
 // folders so a freshly unzipped or renamed version can automatically restore
 // it. Parent/grandparent version folders, user folders and fixed-drive roots
 // are checked (directories whose name contains "CatCursor", including the
@@ -377,8 +383,7 @@ std::vector<std::wstring> findLegacyDataFile(const std::wstring& fileName,
 // Independent custom taskbar text widget.
 //
 // It has its own enable switch, text, font, position, lock state and data file
-// ("taskbar-text.txt"). It does not read or use the companionship day/time
-// component. Backgrounds: acrylic, frosted glass, 24 solid colours, and a
+// ("taskbar-text.txt"). Backgrounds: acrylic, frosted glass, 24 solid colours, and a
 // transparent rounded outline in black or white.
 // ---------------------------------------------------------------------------
 
@@ -554,7 +559,7 @@ public:
             GetTextExtentPoint32W(measureDc, display.c_str(), static_cast<int>(display.size()), &sz);
             textW = sz.cx;
         } else {
-            lines = companion::glyphs(display);
+            lines = taskbarui::glyphs(display);
             for (const auto& line : lines) {
                 SIZE sz{};
                 GetTextExtentPoint32W(measureDc, line.c_str(), static_cast<int>(line.size()), &sz);
@@ -588,13 +593,7 @@ public:
             if (state_.hasOffsetX) {
                 posX = tb.left + static_cast<int>(std::lround(state_.offsetX * scale));
             } else {
-                int anchor = trayRect.left;
-                RECT cr{};
-                HWND companionWnd = FindWindowW(L"CatCursorCompanionWnd", nullptr);
-                if (companionWnd && IsWindowVisible(companionWnd) && GetWindowRect(companionWnd, &cr)) {
-                    if (cr.left >= tb.left && cr.right <= tb.right) anchor = cr.left;
-                }
-                posX = anchor - winW - static_cast<int>(std::lround(8.0 * scale));
+                posX = trayRect.left - winW - static_cast<int>(std::lround(8.0 * scale));
             }
             posX = std::clamp(posX, minX, maxX);
             posY = tb.top + (tbH - winH) / 2;
@@ -604,13 +603,7 @@ public:
             if (state_.hasOffsetY) {
                 posY = tb.top + static_cast<int>(std::lround(state_.offsetY * scale));
             } else {
-                int anchor = trayRect.top;
-                RECT cr{};
-                HWND companionWnd = FindWindowW(L"CatCursorCompanionWnd", nullptr);
-                if (companionWnd && IsWindowVisible(companionWnd) && GetWindowRect(companionWnd, &cr)) {
-                    if (cr.top >= tb.top && cr.bottom <= tb.bottom) anchor = cr.top;
-                }
-                posY = anchor - winH - static_cast<int>(std::lround(8.0 * scale));
+                posY = trayRect.top - winH - static_cast<int>(std::lround(8.0 * scale));
             }
             posY = std::clamp(posY, minY, maxY);
             posX = tb.left + (tbW - winW) / 2;
@@ -628,7 +621,7 @@ public:
                            L"|" + (horizontal ? L"h" : L"v") +
                            L"|" + std::to_wstring(winW) + L"|" + std::to_wstring(winH) +
                            L"|" + std::to_wstring(posX) + L"|" + std::to_wstring(posY) +
-                           L"|" + (companion::lightTaskbarTheme() ? L"L" : L"D");
+                           L"|" + (taskbarui::lightTaskbarTheme() ? L"L" : L"D");
 
         if (!shown_ || key != lastKey_) {
             if (!drawAndPresent(posX, posY, winW, winH, lines, font, lineHeight, horizontal)) {
@@ -670,7 +663,7 @@ public:
     void setOutlineWhite(bool value) { state_.outlineWhite = value; save(); }
     void setBackground(TaskbarTextBackground value) { state_.background = value; save(); }
     void setSolidColor(int idx) {
-        const auto& p = companion::palette();
+        const auto& p = taskbarui::palette();
         if (idx < 0 || idx >= static_cast<int>(p.size())) return;
         state_.solidColor = p[idx].hex;
         save();
@@ -786,7 +779,7 @@ private:
             static_cast<unsigned char>(raw[1]) == 0xBB && static_cast<unsigned char>(raw[2]) == 0xBF) {
             raw.erase(0, 3);
         }
-        std::wstringstream ss(companion::utf8ToWide(raw));
+        std::wstringstream ss(taskbarui::utf8ToWide(raw));
         std::wstring line;
         while (std::getline(ss, line)) {
             if (!line.empty() && line.back() == L'\r') line.pop_back();
@@ -804,7 +797,7 @@ private:
                 else if (value == L"outline") state_.background = TaskbarTextBackground::Outline;
                 else if (value == L"transparent") state_.background = TaskbarTextBackground::Transparent;
             } else if (key == L"text") state_.text = value;
-            else if (key == L"color" && companion::isHexColor(value)) state_.solidColor = value;
+            else if (key == L"color" && taskbarui::isHexColor(value)) state_.solidColor = value;
             else if (key == L"outlinewhite") state_.outlineWhite = value == L"1";
             else if (key == L"font" && !value.empty()) state_.fontFace = value;
             else if (key == L"fontpt") {
@@ -825,7 +818,7 @@ private:
             }
         }
         state_.text = cleanText(state_.text);
-        if (!companion::isHexColor(state_.solidColor)) state_.solidColor = L"#404040";
+        if (!taskbarui::isHexColor(state_.solidColor)) state_.solidColor = L"#404040";
         if (!(state_.fontPt >= 6.0 && state_.fontPt <= 30.0)) state_.fontPt = 9.0;
         if (state_.fontFace.empty()) state_.fontFace = L"Microsoft YaHei UI";
         if (!std::isfinite(state_.offsetX)) { state_.hasOffsetX = false; state_.offsetX = 0.0; }
@@ -837,7 +830,7 @@ private:
         std::ofstream out(std::filesystem::path(path_), std::ios::binary | std::ios::trunc);
         if (!out) return;
         auto line = [&](const char* key, const std::wstring& value) {
-            out << key << '=' << companion::wideToUtf8(value) << '\n';
+            out << key << '=' << taskbarui::wideToUtf8(value) << '\n';
         };
         line("visible", state_.visible ? L"1" : L"0");
         line("locked", state_.locked ? L"1" : L"0");
@@ -982,7 +975,7 @@ private:
             inkR = 26; inkG = 29; inkB = 35;
             glassAlpha = 220.0; backMix = 0.28; edgeMix = 0.24;
         } else if (solid) {
-            COLORREF c = companion::parseHexColor(state_.solidColor);
+            COLORREF c = taskbarui::parseHexColor(state_.solidColor);
             fillR = GetRValue(c); fillG = GetGValue(c); fillB = GetBValue(c);
             double lum = 0.2126 * fillR + 0.7152 * fillG + 0.0722 * fillB;
             lightInk = lum < 150.0;
@@ -990,7 +983,7 @@ private:
         } else if (outline || transparent) {
             // Border-only and fully transparent styles have no colour picker now:
             // auto-pick black ink on a light taskbar and white on a dark taskbar.
-            bool whiteInk = !companion::lightTaskbarTheme();
+            bool whiteInk = !taskbarui::lightTaskbarTheme();
             if (whiteInk) { outlineR = outlineG = outlineB = 249; }
             else { outlineR = 18; outlineG = 18; outlineB = 22; }
             inkR = outlineR;
@@ -1893,8 +1886,6 @@ struct App {
     cat::CatRig rig;
     std::unique_ptr<cat::CatController> ctrl;
     cat::YarnBall yarn;
-    companion::Overlay companion;
-    bool companionReady = false;
     TaskbarTextWidget taskbarText;
     bool taskbarTextReady = false;
 
@@ -1904,7 +1895,8 @@ struct App {
     cat::CatCoat coat = cat::CatCoat::Calico;
     int sizeVal = 78; // 55, 78, 116
     int cursorDistance = 0; // 0 = follow at the cursor; otherwise the cat sits below it by N DIP
-    int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
+    int catOpacity = 100; // 10..100 percent, applied to the cat layer only
+    int fpsCap = 0;   // 0 = auto (up to 100Hz, adaptive 15Hz calm), 60, 30
     cat::CursorStyle cursorStyle = cat::CursorStyle::LegacyPack;
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
     bool autoPauseFullscreen = true;
@@ -1957,13 +1949,13 @@ struct App {
     std::atomic<bool> pinMoveWakeMuted{false};
 
     // "隐藏小猫": hide only the cat sprite (and play objects); the custom
-    // cursor, tray menu, taskbar text and companionship records stay active.
+    // cursor, tray menu and custom taskbar text stay active.
     bool hideCat = false;
     bool musicNodEnabled = false;
     musicnod::MusicNod musicNod;
     int sleepDelay = 5; // seconds from pointer stillness until Sleep
     bool sleepCancelled = false; // "取消小猫睡觉": stay awake at Sit
-    // Long-press companion time: disabled since 1.1.12 (kept for old data /
+    // Long-press time bubble: disabled since 1.1.12 (kept for old data /
     // internal self-test coverage; the menu toggle and preference loading are gone).
     bool longPressTime = false;
     bool timePressCandidate = false;
@@ -1974,11 +1966,9 @@ struct App {
     std::wstring timeBubbleText_;
     LayeredSprite timeTipWin;
     int simulatedLeftOverride = -1; // self-test only: -1 = live GetAsyncKeyState
-
     bool leftButtonDown() const {
         return simulatedLeftOverride >= 0 ? simulatedLeftOverride == 1 : GetAsyncKeyState(VK_LBUTTON) < 0;
     }
-
     // 2D elastic wand bend spring state (sways smoothly with cursor movement!)
     bool wandInited = false;
     double wandLastDipX = 0.0, wandLastDipY = 0.0;
@@ -1996,6 +1986,7 @@ struct App {
     double fpsWorstMs = 0.0;
     double avgRenderMs = 2.0;
     double lastTopmostMs = 0.0;
+    double lastIdleTrimMs = 0.0;
     int lastTargetHz_ = 60;
 
     // Tray
@@ -2097,7 +2088,7 @@ struct App {
         if (f >> pinSetting && (pinSetting == 0 || pinSetting == 1)) {
             pinned = pinSetting != 0;
         }
-        // Line 10 is the old "long press companion time" preference. The
+        // Line 10 is the old long-press time preference. The
         // feature was removed, so consume its value without enabling it.
         int legacyLongPressSetting = 0;
         f >> legacyLongPressSetting;
@@ -2121,6 +2112,10 @@ struct App {
         if (f >> sleepCancelledSetting && (sleepCancelledSetting == 0 || sleepCancelledSetting == 1)) {
             sleepCancelled = sleepCancelledSetting != 0;
         }
+        int opacitySetting = 0;
+        if (f >> opacitySetting && isCatOpacityOption(opacitySetting)) {
+            catOpacity = opacitySetting;
+        }
         return true;
     }
 
@@ -2134,12 +2129,13 @@ struct App {
           << (hideFromCapture ? 1 : 0) << "\n"
           << 1 << "\n" // cursor-pack revision: 1 = 1.1.1 pointer-style choices are explicit
           << (pinned ? 1 : 0) << "\n" // 1.1.6 "固定小猫"
-          << 0 << "\n" // line 10: retired long-press companion time switch
+          << 0 << "\n" // line 10: retired long-press time switch
           << (hideCat ? 1 : 0) << "\n" // 1.1.12 "隐藏小猫"
           << cursorDistance << "\n" // 1.1.15 cat-to-cursor distance (DIP, 0 = off)
           << (musicNodEnabled ? 1 : 0) << "\n" // 1.1.16 nod to music (music apps only)
           << sleepDelay << "\n" // 1.0.4 seconds of pointer stillness before Sleep
-          << (sleepCancelled ? 1 : 0) << "\n"; // 1.0.4 cancel sleeping (stay awake at Sit)
+          << (sleepCancelled ? 1 : 0) << "\n" // 1.0.4 cancel sleeping (stay awake at Sit)
+          << catOpacity << "\n"; // cat layer opacity percentage
         f.flush();
         return f.good();
     }
@@ -2191,6 +2187,10 @@ struct App {
             sleepCancelled = (v != 0);
             anyLoaded = true;
         }
+        if (readDword(L"CatOpacity", v) && isCatOpacityOption(static_cast<int>(v))) {
+            catOpacity = static_cast<int>(v);
+            anyLoaded = true;
+        }
         if (!readDword(L"CursorPackVersion", v) || v < 1) {
             cursorStyle = cat::CursorStyle::LegacyPack;
         }
@@ -2223,6 +2223,7 @@ struct App {
         writeDword(L"MusicNod", musicNodEnabled ? 1u : 0u);
         writeDword(L"SleepDelay", static_cast<DWORD>(sleepDelay));
         writeDword(L"SleepCancelled", sleepCancelled ? 1u : 0u);
+        writeDword(L"CatOpacity", static_cast<DWORD>(catOpacity));
         writeDword(L"LongPressTime", 0u); // retired in 1.1.12
         writeDword(L"CursorPackVersion", 1u);
         RegCloseKey(key);
@@ -2232,7 +2233,7 @@ struct App {
     // Portable preferences.txt beside the exe always wins; HKCU\Software\CatCursor acts as a zero-file
     // backup so read-only folders, Defender Controlled Folder Access, or running from a zip never loses settings.
     void loadPrefs() {
-        longPressTime = false; // the long-press companion-time feature was removed in 1.1.12
+        longPressTime = false; // the long-press time-bubble feature was removed in 1.1.12
         if (!loadPrefsFromFile(prefsPath())) {
             loadPrefsFromRegistry();
         }
@@ -2413,6 +2414,16 @@ struct App {
         addChoice(IDM_SIZE_SMALL,  L"小", sizeVal == 55);
         addChoice(IDM_SIZE_MEDIUM, L"中", sizeVal == 78);
         addChoice(IDM_SIZE_LARGE,  L"大", sizeVal == 116);
+        HMENU opacityMenu = CreatePopupMenu();
+        if (opacityMenu) {
+            for (size_t i = 0; i < std::size(kCatOpacityValues); ++i) {
+                int value = kCatOpacityValues[i];
+                std::wstring label = std::to_wstring(value) + L"%";
+                addChoiceTo(opacityMenu, IDM_CAT_OPACITY_BASE + static_cast<UINT>(i),
+                            label.c_str(), catOpacity == value);
+            }
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacityMenu), L"小猫透明度");
+        }
         HMENU distanceMenu = CreatePopupMenu();
         if (distanceMenu) {
             for (size_t i = 0; i < std::size(kCursorDistanceValues); ++i) {
@@ -2465,13 +2476,6 @@ struct App {
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fpsMenu), L"帧率上限");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        HMENU companionMenu = CreatePopupMenu();
-        if (companionMenu) {
-            addChoiceTo(companionMenu, IDM_COMPANION_VISIBLE, L"任务栏陪伴组件", companion.visiblePref());
-            addChoiceTo(companionMenu, IDM_COMPANION_LOCKED, L"固定组件在任务栏", companion.locked());
-            AppendMenuW(companionMenu, MF_STRING, IDM_COMPANION_NAME, L"自定义猫名…");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(companionMenu), L"陪伴组件");
-        }
         HMENU taskbarTextMenu = CreatePopupMenu();
         if (taskbarTextMenu) {
             auto addTextChoice = [&](UINT id, const wchar_t* label, bool checked) {
@@ -2499,7 +2503,7 @@ struct App {
             }
             HMENU solidColorMenu = CreatePopupMenu();
             if (solidColorMenu) {
-                const auto& colors = companion::palette();
+                const auto& colors = taskbarui::palette();
                 const std::wstring currentSolid = taskbarText.solidColor();
                 for (int i = 0; i < static_cast<int>(colors.size()); ++i) {
                     std::wstring label = std::wstring(colors[i].name) + L"  " + colors[i].hex;
@@ -2740,7 +2744,6 @@ struct App {
         bool woke = false;
         while (mouseRing.pop(ev)) {
             if (closing) continue;
-            if (companionReady && companion.hitTest(ev.pt)) continue;
             if (suspended) continue;
             if (pinned && hasPinAnchor) {
                 if (ev.msg == WM_LBUTTONDOWN) {
@@ -2766,7 +2769,8 @@ struct App {
             ensureController(dipX, dipY, now);
             lastMoveMs = now;
             switch (ev.msg) {
-                case WM_LBUTTONDOWN:
+                case WM_LBUTTONDOWN: {
+                    bool onCat = pointOnCat(ev.pt);
                     hasOrigin = true;
                     dragOrigin = ev.pt;
                     dragDownMs = now;
@@ -2774,9 +2778,10 @@ struct App {
                     dragOriginIsFileArea = (!dragOriginIsResizeBorder && yarnMode == YarnMode::HideOnFileDrag)
                                                ? isFileDragOrigin(ev.pt) : false;
                     suppressYarnThisDrag = false;
-                    if (longPressTime && pointOnCat(ev.pt)) beginTimePressCandidate(ev.pt, now);
+                    if (longPressTime && onCat) beginTimePressCandidate(ev.pt, now);
                     controllerPress(cat::PawSide::Left, dipX, dipY, now);
                     break;
+                }
                 case WM_LBUTTONUP:
                     releaseBallFromInput(ev.pt, now);
                     break;
@@ -3118,8 +3123,7 @@ struct App {
     }
 
     bool showTimeBubble(double now, const std::wstring* overrideText = nullptr) {
-        std::wstring text = overrideText ? *overrideText :
-            (companionReady ? companion.activeTimeText() : L"0H0Min");
+        std::wstring text = overrideText ? *overrideText : L"0H0Min";
         if (!drawTimeBubble(text)) return false;
         timeBubbleText_ = text;
         timeBubbleHeld = true;
@@ -3343,8 +3347,9 @@ struct App {
         if (hideCat) {
             // Keep the custom cursor and controller alive, but show no cat or
             // play-object windows and skip all drawing while hidden.
-            if (catWin.visible()) catWin.hide(false);
-            if (yarnWin.visible()) yarnWin.hide(true);
+            catWin.hide(true);
+            yarnWin.hide(true);
+            sharedScratch.release();
             yarnActive = false;
             yarnHeld = false;
             yarnZState = 0;
@@ -3377,7 +3382,6 @@ struct App {
             drawX = (pinAnchorPhysX - monRect.left) / dpiScale;
             drawY = (pinAnchorPhysY - monRect.top) / dpiScale;
         }
-
         // Compute subpixel-exact physical top-left of the size-adaptive DIP cat window
         SpriteBox box = spriteBoxForSize(sizeVal);
         double idealX = std::round(drawX) - box.anchorX;
@@ -3414,7 +3418,8 @@ struct App {
         rig.draw(ctx, drawPose, opts);
         ctx.restore();
 
-        catWin.present(physX, physY, 255);
+        int layerAlpha = static_cast<int>(std::lround(std::clamp(catOpacity, 10, 100) * 2.55));
+        catWin.present(physX, physY, static_cast<uint8_t>(layerAlpha));
         lastCatAnchorPhysX = static_cast<double>(monRect.left) + drawX * dpiScale;
         lastCatAnchorPhysY = static_cast<double>(monRect.top) + drawY * dpiScale;
         hasLastCatAnchor = true;
@@ -3506,6 +3511,18 @@ struct App {
         if (renderElapsed >= 0.0 && renderElapsed < 100.0) {
             avgRenderMs = avgRenderMs * 0.9 + renderElapsed * 0.1;
         }
+        // A desktop pet can stay in a calm pose for hours. Periodically return
+        // its idle pages to Windows instead of holding peak animation buffers
+        // in the working set forever.
+        if (!selfTest && ctrl && ctrl->motionTier() == 2 && now - lastMoveMs > 3000.0) {
+            if (lastIdleTrimMs == 0.0) lastIdleTrimMs = now;
+            else if (now - lastIdleTrimMs > 30000.0) {
+                lastIdleTrimMs = now;
+                SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+            }
+        } else {
+            lastIdleTrimMs = 0.0;
+        }
     }
 
     bool installMouseHook();
@@ -3547,10 +3564,12 @@ struct App {
             restoreCursor();
             musicNod.suspend();
             ctrl.reset();
-            catWin.hide(false);
+            catWin.hide(true);
+            sharedScratch.release();
             updateTrayTip(userPaused ? L"猫猫光标 · 已暂停" : L"猫猫光标 · 全屏自动静默中");
         } else {
             installMouseHook();
+            updateSpriteSizes();
             POINT pt{};
             GetCursorPos(&pt);
             double now = nowMs();
@@ -3585,23 +3604,24 @@ struct App {
             cancelYarnImmediately();
             mouseRing.clear();
             musicNod.suspend();
-            if (catWin.visible()) catWin.hide(false);
-            if (yarnWin.visible()) yarnWin.hide(true);
+            catWin.hide(true);
+            yarnWin.hide(true);
+            sharedScratch.release();
+        } else {
+            updateSpriteSizes();
         }
         savePrefs();
     }
 
-    void refreshCompanion() {
-        if (companionReady) companion.update(!autoPaused);
+    void refreshTaskbarText() {
         if (taskbarTextReady) taskbarText.update(!autoPaused);
     }
 
     void changeCoat(cat::CatCoat next) {
         if (next == coat) return;
-        if (companionReady) companion.selectCoat(coat, next);
         coat = next;
         savePrefs();
-        refreshCompanion();
+        refreshTaskbarText();
     }
 
     void checkFullscreen() {
@@ -3615,15 +3635,27 @@ struct App {
 
     void armNextTimer(double now) {
         if (!waitTimer || suspended || closing) return;
+        if (hideCat) {
+            // Nothing is drawn while the cat is hidden. Stop periodic animation
+            // ticks; the low-level mouse hook wakes us only when the custom
+            // cursor needs a position refresh.
+            lastTargetHz_ = 0;
+            inLowPowerTier.store(true, std::memory_order_relaxed);
+            wakeSignaled.store(false, std::memory_order_relaxed);
+            CancelWaitableTimer(waitTimer);
+            return;
+        }
         bool musicBoost = musicNodEnabled && musicNod.isReacting();
         int tier = (ctrl && !yarnActive && !isWandSettling() && !musicBoost &&
                     (now - lastMoveMs > 350.0)) ? ctrl->motionTier() : 0;
         int monitorCap = std::clamp(monHz, 60, 120);
-        // Keep CPU headroom on slower laptops/iGPUs so rendering never saturates a core
-        int budgetHz = std::clamp(static_cast<int>(420.0 / std::max(avgRenderMs, 1.0)), 30, monitorCap);
+        // Keep CPU headroom on slower laptops/iGPUs so rendering never saturates
+        // a core. In auto mode a high-refresh display is capped at 100 Hz.
+        int autoCap = std::min(monitorCap, 100);
+        int budgetHz = std::clamp(static_cast<int>(260.0 / std::max(avgRenderMs, 1.0)), 15, autoCap);
         int activeHz = (fpsCap > 0) ? fpsCap : budgetHz;
-        int targetHz = (tier == 2) ? std::min(30, activeHz)
-                     : (tier == 1) ? std::min(60, activeHz)
+        int targetHz = (tier == 2) ? std::min(15, activeHz)
+                     : (tier == 1) ? std::min(30, activeHz)
                                    : activeHz;
         lastTargetHz_ = targetHz;
         bool lowPower = (targetHz < activeHz);
@@ -3771,7 +3803,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (g_app && wp == IDT_FULLSCREEN_CHECK) {
                 g_app->checkFullscreen();
-                g_app->refreshCompanion();
+                g_app->refreshTaskbarText();
             }
             return 0;
         case WM_COMMAND:
@@ -3845,89 +3877,71 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_app->cancelYarnImmediately();
                         g_app->savePrefs();
                         break;
-                    case IDM_COMPANION_VISIBLE:
-                        if (g_app->companionReady) {
-                            g_app->companion.toggleVisible();
-                            g_app->refreshCompanion();
-                        }
-                        break;
-                    case IDM_COMPANION_LOCKED:
-                        if (g_app->companionReady) {
-                            g_app->companion.toggleLocked();
-                            g_app->refreshCompanion();
-                        }
-                        break;
-                    case IDM_COMPANION_NAME:
-                        if (g_app->companionReady) {
-                            g_app->companion.editCurrentName(hwnd);
-                            g_app->refreshCompanion();
-                        }
-                        break;
                     case IDM_TASKBAR_TEXT_VISIBLE:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.toggleVisible();
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_TASKBAR_TEXT_LOCKED:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.toggleLocked();
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_TASKBAR_TEXT_EDIT:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.editText(hwnd);
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_TASKBAR_TEXT_FONT:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.chooseFont(hwnd);
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_TASKBAR_TEXT_BG_ACRYLIC:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.setBackground(TaskbarTextBackground::Acrylic);
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_TASKBAR_TEXT_BG_FROSTED:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.setBackground(TaskbarTextBackground::Frosted);
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_TASKBAR_TEXT_BG_SOLID:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.setBackground(TaskbarTextBackground::Solid);
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_TASKBAR_TEXT_BG_OUTLINE:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.setBackground(TaskbarTextBackground::Outline);
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_TASKBAR_TEXT_BG_TRANSPARENT:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.setBackground(TaskbarTextBackground::Transparent);
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_TASKBAR_TEXT_RESET_POS:
                         if (g_app->taskbarTextReady) {
                             g_app->taskbarText.resetPosition();
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     case IDM_AUTO_FS:
                         g_app->autoPauseFullscreen = !g_app->autoPauseFullscreen;
                         g_app->savePrefs();
                         g_app->checkFullscreen();
-                        g_app->refreshCompanion();
+                        g_app->refreshTaskbarText();
                         break;
                     case IDM_HIDE_CAPTURE:
                         g_app->hideFromCapture = !g_app->hideFromCapture;
@@ -3957,7 +3971,12 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDM_EXIT:        DestroyWindow(hwnd); break;
                     default: {
                         UINT code = LOWORD(wp);
-                        if (code >= IDM_CAT_DISTANCE_BASE &&
+                        if (code >= IDM_CAT_OPACITY_BASE &&
+                            code < IDM_CAT_OPACITY_BASE + static_cast<UINT>(std::size(kCatOpacityValues))) {
+                            g_app->catOpacity = kCatOpacityValues[code - IDM_CAT_OPACITY_BASE];
+                            g_app->savePrefs();
+                            redrawNow = true;
+                        } else if (code >= IDM_CAT_DISTANCE_BASE &&
                             code < IDM_CAT_DISTANCE_BASE + static_cast<UINT>(std::size(kCursorDistanceValues))) {
                             g_app->setCursorDistance(kCursorDistanceValues[code - IDM_CAT_DISTANCE_BASE]);
                             redrawNow = true;
@@ -3970,7 +3989,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         } else if (g_app->taskbarTextReady && code >= IDM_TASKBAR_TEXT_COLOR_BASE &&
                                    code < IDM_TASKBAR_TEXT_COLOR_BASE + 24) {
                             g_app->taskbarText.setSolidColor(static_cast<int>(code - IDM_TASKBAR_TEXT_COLOR_BASE));
-                            g_app->refreshCompanion();
+                            g_app->refreshTaskbarText();
                         }
                         break;
                     }
@@ -4087,6 +4106,12 @@ int runRenderSamples(const std::wstring& outDir) {
         {L"52_cow_idle.png",          cat::CatCoat::Cow, cat::ClipId::Idle,    0.00, -10 * cat::DEG, false},
         {L"53_cow_sleep.png",         cat::CatCoat::Cow, cat::ClipId::Sleep,   0.35, -45 * cat::DEG, false},
         {L"54_cow_stretch.png",       cat::CatCoat::Cow, cat::ClipId::Stretch, 0.25, -45 * cat::DEG, false},
+        {L"56_cow_sleep_back.png",    cat::CatCoat::Cow, cat::ClipId::SleepPancake, 0.35, -45 * cat::DEG, false},
+        {L"60_calico_sleep_back.png", cat::CatCoat::Calico, cat::ClipId::SleepPancake, 0.35, -45 * cat::DEG, false},
+        {L"62_calico_sleep_loaf.png", cat::CatCoat::Calico, cat::ClipId::SleepLoaf, 0.35, -45 * cat::DEG, false},
+        {L"63_calico_sleep_sphinx.png", cat::CatCoat::Calico, cat::ClipId::SleepSphinx, 0.35, -45 * cat::DEG, false},
+        {L"65_cow_sleep_loaf.png", cat::CatCoat::Cow, cat::ClipId::SleepLoaf, 0.35, -45 * cat::DEG, false},
+        {L"66_cow_sleep_sphinx.png", cat::CatCoat::Cow, cat::ClipId::SleepSphinx, 0.35, -45 * cat::DEG, false},
     };
 
     for (const auto& s : samples) {
@@ -4468,6 +4493,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->musicNodEnabled = true;
         wApp->sleepDelay = 60;
         wApp->sleepCancelled = true;
+        wApp->catOpacity = 60;
         wApp->longPressTime = false;
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
@@ -4483,7 +4509,8 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->cursorDistance != wApp->cursorDistance ||
             rFile->musicNodEnabled != wApp->musicNodEnabled ||
             rFile->sleepDelay != wApp->sleepDelay ||
-            rFile->sleepCancelled != wApp->sleepCancelled) {
+            rFile->sleepCancelled != wApp->sleepCancelled ||
+            rFile->catOpacity != wApp->catOpacity) {
             prefsOk = false;
         }
         DeleteFileW(tmpPref.c_str());
@@ -4499,7 +4526,8 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->cursorDistance != wApp->cursorDistance ||
             rReg->musicNodEnabled != wApp->musicNodEnabled ||
             rReg->sleepDelay != wApp->sleepDelay ||
-            rReg->sleepCancelled != wApp->sleepCancelled) {
+            rReg->sleepCancelled != wApp->sleepCancelled ||
+            rReg->catOpacity != wApp->catOpacity) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
@@ -4513,12 +4541,17 @@ int runSelfTest(HINSTANCE hInst) {
         sc.setSleepDelaySeconds(30.0);
         double st = 2000.0;
         int sleepAt = -1;
+        bool sawSleep = false;
         for (int i = 1; i <= 2000; ++i) {
             st += 16.0;
             const auto& out = sc.update(0.016, st);
-            if (std::strcmp(out.state, "sleep") == 0) { sleepAt = i * 16; break; }
+            if (std::strncmp(out.state, "sleep", 5) == 0) {
+                sleepAt = i * 16;
+                sawSleep = true;
+                break;
+            }
         }
-        if (sleepAt < 29800 || sleepAt > 30200) sleepControlOk = false;
+        if (sleepAt < 29800 || sleepAt > 30200 || !sawSleep) sleepControlOk = false;
 
         sc.setSleepCancelled(true);
         bool sawWake = false, stayedAwake = true, sawSit = false;
@@ -4526,7 +4559,8 @@ int runSelfTest(HINSTANCE hInst) {
             st += 16.0;
             const auto& out = sc.update(0.016, st);
             if (i < 40 && std::strcmp(out.state, "wake") == 0) sawWake = true;
-            if (i > 5 && (std::strcmp(out.state, "sleep") == 0 || std::strcmp(out.state, "lieDown") == 0)) {
+            if (i > 5 && (std::strncmp(out.state, "sleep", 5) == 0 ||
+                          std::strcmp(out.state, "lieDown") == 0)) {
                 stayedAwake = false;
             }
             if (std::strcmp(out.state, "sit") == 0) sawSit = true;
@@ -4539,9 +4573,51 @@ int runSelfTest(HINSTANCE hInst) {
         for (int i = 1; i <= 500; ++i) {
             st += 16.0;
             const auto& out = sc.update(0.016, st);
-            if (std::strcmp(out.state, "sleep") == 0) { resumedSleepAt = i * 16; break; }
+            if (std::strncmp(out.state, "sleep", 5) == 0) { resumedSleepAt = i * 16; break; }
         }
         if (resumedSleepAt < 4800 || resumedSleepAt > 5200) sleepControlOk = false;
+    }
+
+    // Verify the nap poses are distinct, closed-eyed and snoring.
+    bool newMotionOk = true;
+    {
+        const auto& clips = cat::CatClips::instance();
+        cat::CatPose a = clips.eval(cat::ClipId::Sleep, 0.2);
+        cat::CatPose b = clips.eval(cat::ClipId::SleepPancake, 0.2);
+        if (std::fabs(a.legFL.z - b.legFL.z) < 10.0 || b.fx.zzz < 0.5) newMotionOk = false;
+        cat::CatPose loaf = clips.eval(cat::ClipId::SleepLoaf, 0.2);
+        cat::CatPose sphinx = clips.eval(cat::ClipId::SleepSphinx, 0.2);
+        if (loaf.fx.zzz < 0.5 || sphinx.fx.zzz < 0.5) newMotionOk = false;
+        if (loaf.eyes.open > 0.05 || sphinx.eyes.open > 0.05) newMotionOk = false;
+        if (std::fabs(loaf.head.z - a.head.z) < 4.0 || std::fabs(sphinx.head.y - a.head.y) < 5.0) newMotionOk = false;
+
+        // Every nap picks one random pose and keeps it for the whole nap.
+        // Repeated naps must be able to reach all four poses, and none of
+        // them may switch into another sleeping pose on its own.
+        const char* poseNames[] = {"sleepPancake", "sleepLoaf", "sleepSphinx", "sleep"};
+        int seenMask = 0;
+        for (int trial = 0; trial < 32 && newMotionOk; ++trial) {
+            cat::CatController tc(500.0, 400.0, 0.78, false);
+            tc.setBounds(2560.0, 1440.0);
+            tc.setSleepDelaySeconds(5.0);
+            tc.seedSleepRandom(0x9E3779B9u + static_cast<uint32_t>(trial) * 0x85EBCA6Bu);
+            double tt = 2000.0;
+            std::string chosen;
+            for (int i = 0; i < 450; ++i) {
+                tt += 16.0;
+                const auto& out = tc.update(0.016, tt);
+                if (std::strncmp(out.state, "sleep", 5) == 0) { chosen = out.state; break; }
+            }
+            int idx = tc.chosenSleepPoseIndex();
+            if (chosen.empty() || chosen != poseNames[idx]) { newMotionOk = false; break; }
+            seenMask |= 1 << idx;
+            for (int i = 0; i < 260; ++i) {
+                tt += 16.0;
+                const auto& out = tc.update(0.016, tt);
+                if (chosen != out.state) { newMotionOk = false; break; }
+            }
+        }
+        if (seenMask != 15) newMotionOk = false;
     }
 
     // Verify responsive dizzy triggers (both fast circle swirl & relaxed back-and-forth flick) + resize tug (Issue #8)
@@ -4730,38 +4806,7 @@ int runSelfTest(HINSTANCE hInst) {
     {
         // The long-press bubble was removed from the product UI in 1.1.12.
         // Keep its internal regression coverage enabled only for this test;
-        // 1.0.6 also removed the taskbar companionship-day display and live tracking.
         app.longPressTime = true;
-        if (companion::formatCompanionTime(0.0) != L"0H0Min" ||
-            companion::formatCompanionTime(59.9) != L"0H0Min" ||
-            companion::formatCompanionTime(60.0) != L"0H1Min" ||
-            companion::formatCompanionTime(3725.0) != L"1H2Min") timeOk = false;
-
-        std::wstring tmpTime = getExeDir() + L"\\build\\selftest_companion_time.txt";
-        {
-            std::ofstream f(std::filesystem::path(tmpTime), std::ios::binary | std::ios::trunc);
-            f << "name0=" << companion::wideToUtf8(L"黑猫")
-              << "\nsimple=1\ndays0=2026-01-01,2026-01-02\ntime0=3725.500\n";
-        }
-        companion::Overlay ov;
-        if (!ov.create(hInst, tmpTime)) {
-            timeOk = false;
-        } else {
-            ov.start(cat::CatCoat::Black);
-            if (ov.activeCompanionText() != L"黑猫") timeOk = false; // 1.0.6: taskbar shows the name only
-            if (ov.activeTimeText() != L"1H2Min") timeOk = false;
-            Sleep(1050);
-            ov.update(false);
-            double beforeSave = ov.state().cats[0].companionSeconds;
-            if (std::fabs(beforeSave - 3725.5) > 0.01) timeOk = false; // legacy value must not keep ticking
-            ov.destroy();
-        }
-        {
-            std::ifstream rf(std::filesystem::path(tmpTime), std::ios::binary);
-            std::string saved((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
-            if (saved.find("time0=") == std::string::npos) timeOk = false;
-        }
-        DeleteFileW(tmpTime.c_str());
 
         std::wstring sampleText = L"12H34Min";
         app.timeBubbleHeld = false;
@@ -4838,60 +4883,6 @@ int runSelfTest(HINSTANCE hInst) {
         app.longPressTime = false;
     }
 
-    bool legacyOk = true;
-    {
-        if (companion::CatCount != 10 || companion::defaultName(8) != L"罗小黑" ||
-            companion::coatIndex(cat::CatCoat::LuoXiaohei) != 8 ||
-            companion::defaultName(9) != L"奶牛猫" ||
-            companion::coatIndex(cat::CatCoat::Cow) != 9) legacyOk = false;
-        std::wstring legacyPath = getExeDir() + L"\\build\\selftest_legacy_old.txt";
-        std::wstring currentPath = getExeDir() + L"\\build\\selftest_legacy_current.txt";
-        std::wstring freshPath = getExeDir() + L"\\build\\selftest_legacy_fresh.txt";
-        DeleteFileW(legacyPath.c_str());
-        DeleteFileW(currentPath.c_str());
-        DeleteFileW(freshPath.c_str());
-        auto writeWideFile = [](const std::wstring& p, const std::wstring& content) {
-            std::ofstream f(std::filesystem::path(p), std::ios::binary | std::ios::trunc);
-            f << companion::wideToUtf8(content);
-        };
-        writeWideFile(legacyPath,
-            L"visible=1\nsimple=1\ncolor=#FF0000\nspacing=1.000000\n"
-            L"name4=小狸\ndays4=2026-12-26,2026-12-27\ntime4=80.000\n"
-            L"days3=2026-12-27\ntime3=12.000\n");
-        writeWideFile(currentPath,
-            L"name4=狸花猫\ndays4=2026-12-27\ntime4=125.000\n");
-
-        companion::Overlay currentOverlay;
-        if (!currentOverlay.create(hInst, currentPath)) {
-            legacyOk = false;
-        } else {
-            if (!currentOverlay.mergeLegacyHistory({legacyPath})) legacyOk = false;
-            const auto& st = currentOverlay.state();
-            if (st.cats[4].name != L"狸花猫" || st.cats[4].days.size() != 2 ||
-                std::fabs(st.cats[4].companionSeconds - 125.0) > 0.01 ||
-                st.cats[3].days.size() != 1 || std::fabs(st.cats[3].companionSeconds - 12.0) > 0.01)
-                legacyOk = false;
-            if (st.simple || st.letterSpacing != 0.0) legacyOk = false; // existing local settings win
-            currentOverlay.destroy();
-        }
-
-        companion::Overlay freshOverlay;
-        if (!freshOverlay.create(hInst, freshPath)) {
-            legacyOk = false;
-        } else {
-            if (!freshOverlay.mergeLegacyHistory({legacyPath})) legacyOk = false;
-            const auto& st = freshOverlay.state();
-            if (st.cats[4].name != L"小狸" || st.cats[4].days.size() != 2 ||
-                std::fabs(st.cats[4].companionSeconds - 80.0) > 0.01 ||
-                !st.simple || st.color != L"#FF0000" || std::fabs(st.letterSpacing - 1.0) > 0.01)
-                legacyOk = false;
-            freshOverlay.destroy();
-        }
-        DeleteFileW(legacyPath.c_str());
-        DeleteFileW(currentPath.c_str());
-        DeleteFileW(freshPath.c_str());
-    }
-
     bool taskbarTextOk = true;
     {
         std::wstring tempPath = getExeDir() + L"\\build\\selftest_taskbar_text.txt";
@@ -4943,7 +4934,7 @@ int runSelfTest(HINSTANCE hInst) {
         DeleteFileW(freshTextPath.c_str());
         {
             std::ofstream f(std::filesystem::path(legacyTextPath), std::ios::binary | std::ios::trunc);
-            f << "visible=1\nlocked=0\nstyle=outline\ntext=" << companion::wideToUtf8(L"保存的旧文字")
+            f << "visible=1\nlocked=0\nstyle=outline\ntext=" << taskbarui::wideToUtf8(L"保存的旧文字")
               << "\ncolor=#FFD700\noutlinewhite=0\nfont=Microsoft YaHei UI\nfontpt=9.000000\n"
                  "bold=0\nitalic=0\noffsetx=321.500000\noffsety=\n";
         }
@@ -4973,6 +4964,7 @@ int runSelfTest(HINSTANCE hInst) {
         t += 16.0;
         if (app.catWin.visible() || app.yarnWin.visible()) hideCatOk = false;
         app.hideCat = false;
+        app.updateSpriteSizes();
         app.renderFrame(t);
         t += 16.0;
         if (!app.catWin.visible()) hideCatOk = false;
@@ -5000,11 +4992,11 @@ int runSelfTest(HINSTANCE hInst) {
         << " cursor_distance_ok=" << (cursorDistanceOk ? "true" : "false")
         << " music_nod_ok=" << (musicNodOk ? "true" : "false")
         << " sleep_control_ok=" << (sleepControlOk ? "true" : "false")
+        << " new_motion_ok=" << (newMotionOk ? "true" : "false")
         << " time_ok=" << (timeOk ? "true" : "false")
         << " fonts_ok=" << (fontsOk ? "true" : "false")
         << " fonts_loaded=" << loadedBundledFonts
         << " taskbar_text_ok=" << (taskbarTextOk ? "true" : "false")
-        << " legacy_merge_ok=" << (legacyOk ? "true" : "false")
         << " hide_cat_ok=" << (hideCatOk ? "true" : "false")
         << " dizzy_ok=" << (dizzyOk ? "true" : "false")
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
@@ -5015,8 +5007,8 @@ int runSelfTest(HINSTANCE hInst) {
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
         !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !pinOk || !timeOk ||
-        !fontsOk || !taskbarTextOk || !legacyOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
-        !musicNodOk || !sleepControlOk) return 3;
+        !fontsOk || !taskbarTextOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
+        !musicNodOk || !sleepControlOk || !newMotionOk) return 3;
     return 0;
 }
 
@@ -5186,19 +5178,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
     app.applyCaptureVisibility();
 
-    // Taskbar companionship text overlay (seven cats, per-cat names and active days).
-    std::wstring companionDataPath = getExeDir() + L"\\companion.txt";
-    app.companionReady = app.companion.create(hInst, companionDataPath);
-    if (app.companionReady) {
-        // Unzipping a new version into a fresh folder should not lose the old
-        // companionship days / elapsed time. Merge older CatCursor folders
-        // automatically before marking today's day for the current cat.
-        std::vector<std::wstring> legacyCompanions = findLegacyDataFile(L"companion.txt", companionDataPath);
-        if (!legacyCompanions.empty()) app.companion.mergeLegacyHistory(legacyCompanions);
-        app.companion.start(app.coat);
-    }
-
-    // Independent custom taskbar text widget (own switch, text, style and file).
+    // Custom taskbar text widget (own switch, text, style and file).
     std::wstring taskbarTextDataPath = getExeDir() + L"\\taskbar-text.txt";
     app.taskbarTextReady = app.taskbarText.create(hInst, taskbarTextDataPath);
     if (app.taskbarTextReady) {
@@ -5271,7 +5251,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         app.renderFrame(tNow);
         app.armNextTimer(tNow);
     }
-    app.refreshCompanion();
+    app.refreshTaskbarText();
 
     // Shed one-time initialization pages
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
@@ -5312,11 +5292,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // Clean teardown & restore cursor
     app.closing = true;
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
-    if (app.companionReady) {
-        app.companion.update(false);
-        app.companion.destroy();
-        app.companionReady = false;
-    }
     if (app.taskbarTextReady) {
         app.taskbarText.update(false);
         app.taskbarText.destroy();

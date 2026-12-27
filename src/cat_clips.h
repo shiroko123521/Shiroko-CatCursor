@@ -25,6 +25,9 @@ enum class ClipId {
     Stretch,
     Meow,
     Roll,
+    SleepPancake,
+    SleepLoaf,
+    SleepSphinx,
     Count
 };
 
@@ -80,8 +83,55 @@ public:
             case ClipId::Stretch:  return evalStretchAt(t, 0.0);
             case ClipId::Meow:     return evalMeowClip(t);
             case ClipId::Roll:     return evalRoll(t);
+            case ClipId::SleepPancake: return evalSleepPancake(t);
+            case ClipId::SleepLoaf: return evalSleepLoaf(t);
+            case ClipId::SleepSphinx: return evalSleepSphinx(t);
             default:               return evalIdle(t);
         }
+    }
+
+    // Sleep-pose order used by CatController: 0=pancake, 1=loaf, 2=sphinx,
+    // 3=classic curl. Each nap picks one of these four at random.
+    static constexpr int SLEEP_POSE_COUNT = 4;
+
+    // Awake -> randomly chosen nap pose. The shared lie-down motion is kept;
+    // after the cat is prone it settles into this nap's own final pose, so
+    // there is no jump from the classic curl into another pose.
+    CatPose evalSleepEnter(int idx, double q) const {
+        if (idx == 3) return evalLieDown(q);
+        constexpr double kAwakeLie = 0.58;
+        if (q <= kAwakeLie) return evalLieDown(q);
+        CatPose target;
+        switch (idx) {
+            case 0: target = evalSleepPancake(0.0); break;
+            case 1: target = evalSleepLoaf(0.0); break;
+            default: target = evalSleepSphinx(0.0); break;
+        }
+        double u = clamp01((q - kAwakeLie) / (1.0 - kAwakeLie));
+        double e = u * u * (3.0 - 2.0 * u);
+        double h = std::sin(PI * u);
+        CatPose V = CatPose::lerp(evalLieDown(kAwakeLie), target, e);
+        V.root.squash += 0.025 * h;
+        V.chest.y += 0.5 * h;
+        V.head.y += 0.8 * h;
+        V.tail.curlSide += 5.0 * DEG * h;
+        V.fx.phase = q;
+        return V;
+    }
+
+    // That same nap pose -> awake. The first part blends the actual chosen
+    // sleeping pose into the shared wake-up motion; the classic curl keeps
+    // using the original wake sequence directly.
+    CatPose evalSleepWake(int idx, double q) const {
+        if (idx == 3) return evalWake(q);
+        CatPose source;
+        switch (idx) {
+            case 0: source = evalSleepPancake(0.0); break;
+            case 1: source = evalSleepLoaf(0.0); break;
+            default: source = evalSleepSphinx(0.0); break;
+        }
+        double e = ss(0.0, 0.30, q);
+        return CatPose::lerp(source, evalWake(q), e);
     }
 
     static double meowAt(double q) {
@@ -387,6 +437,9 @@ private:
             {ClipId::Stretch,  "stretch",  2.8,  true,  0.0,         0.0,     0.0,      0.0},
             {ClipId::Meow,     "meow",     1.1,  false, 0.0,         0.0,     0.0,      0.0},
             {ClipId::Roll,     "roll",     0.64, true,  0.0,         0.0,     0.0,      0.0},
+            {ClipId::SleepPancake, "sleepPancake", 4.2, true, 0.0,      0.0,     0.0,      0.0},
+            {ClipId::SleepLoaf,    "sleepLoaf",    4.2, true, 0.0,      0.0,     0.0,      0.0},
+            {ClipId::SleepSphinx,  "sleepSphinx",  4.2, true, 0.0,      0.0,     0.0,      0.0},
         }};
 
         // yq (idle base)
@@ -422,6 +475,58 @@ private:
         sleepBase_.eyes.open = 0.0;
         sleepBase_.shadow.scale = 1.05;
         sleep0_ = evalSleep(0.0);
+
+        // Alternate sleep pose: a stretched-out "pancake" sprawl with both
+        // forelegs reaching forward and hind legs trailing behind.
+        sleepPancakeBase_ = sleepBase_;
+        sleepPancakeBase_.pelvis.x = 2.0; sleepPancakeBase_.pelvis.y = 13.0; sleepPancakeBase_.pelvis.z = -27.0;
+        sleepPancakeBase_.chest.x = 0.0; sleepPancakeBase_.chest.y = 12.0; sleepPancakeBase_.chest.z = 11.0;
+        sleepPancakeBase_.head.x = 0.0; sleepPancakeBase_.head.y = 12.5; sleepPancakeBase_.head.z = 31.0;
+        sleepPancakeBase_.head.yaw = 28.0 * DEG; sleepPancakeBase_.head.pitch = 10.0 * DEG; sleepPancakeBase_.head.roll = 12.0 * DEG;
+        sleepPancakeBase_.earL = {18.0 * DEG, 10.0 * DEG};
+        sleepPancakeBase_.earR = {18.0 * DEG, 8.0 * DEG};
+        sleepPancakeBase_.legFL = {11.0, 0.8, 33.0, 0.2};
+        sleepPancakeBase_.legFR = {-11.0, 0.0, 30.0, 0.2};
+        sleepPancakeBase_.legBL = {14.0, 0.0, -29.0, 0.1};
+        sleepPancakeBase_.legBR = {-14.0, 0.0, -29.0, 0.1};
+        sleepPancakeBase_.tail.lift = -8.0 * DEG; sleepPancakeBase_.tail.side = 68.0 * DEG;
+        sleepPancakeBase_.tail.curlUp = 0.0; sleepPancakeBase_.tail.curlSide = 90.0 * DEG;
+        sleepPancakeBase_.eyes.open = 0.0;
+        sleepPancakeBase_.shadow.scale = 1.08;
+
+        // A tighter, rounder "loaf" nap: paws tucked in front, tail curled.
+        sleepLoafBase_ = sleepBase_;
+        sleepLoafBase_.pelvis.x = 0.0; sleepLoafBase_.pelvis.y = 13.0; sleepLoafBase_.pelvis.z = -10.0;
+        sleepLoafBase_.chest.x = 0.0; sleepLoafBase_.chest.y = 13.0; sleepLoafBase_.chest.z = -2.0;
+        sleepLoafBase_.head.x = 0.0; sleepLoafBase_.head.y = 15.0; sleepLoafBase_.head.z = 17.0;
+        sleepLoafBase_.head.yaw = 18.0 * DEG; sleepLoafBase_.head.pitch = 18.0 * DEG; sleepLoafBase_.head.roll = 0.0;
+        sleepLoafBase_.earL = {10.0 * DEG, 10.0 * DEG};
+        sleepLoafBase_.earR = {10.0 * DEG, 8.0 * DEG};
+        sleepLoafBase_.legFL = {6.0, 0.0, 28.0, 1.1};
+        sleepLoafBase_.legFR = {-6.0, 0.0, 16.0, 1.1};
+        sleepLoafBase_.legBL = {15.0, 0.0, -5.0, 0.8};
+        sleepLoafBase_.legBR = {-15.0, 0.0, -5.0, 0.8};
+        sleepLoafBase_.tail.lift = -2.0 * DEG; sleepLoafBase_.tail.side = 65.0 * DEG;
+        sleepLoafBase_.tail.curlUp = 0.0; sleepLoafBase_.tail.curlSide = 185.0 * DEG;
+        sleepLoafBase_.eyes.open = 0.0;
+        sleepLoafBase_.shadow.scale = 1.02;
+
+        // "Sphinx" dozing: chest up, both forelegs stretched out ahead.
+        sleepSphinxBase_ = sleepBase_;
+        sleepSphinxBase_.pelvis.x = 0.0; sleepSphinxBase_.pelvis.y = 13.0; sleepSphinxBase_.pelvis.z = -12.0;
+        sleepSphinxBase_.chest.x = 0.0; sleepSphinxBase_.chest.y = 16.0; sleepSphinxBase_.chest.z = 4.0;
+        sleepSphinxBase_.head.x = 0.0; sleepSphinxBase_.head.y = 28.0; sleepSphinxBase_.head.z = 21.0;
+        sleepSphinxBase_.head.yaw = 12.0 * DEG; sleepSphinxBase_.head.pitch = 5.0 * DEG; sleepSphinxBase_.head.roll = 0.0;
+        sleepSphinxBase_.earL = {8.0 * DEG, 7.0 * DEG};
+        sleepSphinxBase_.earR = {8.0 * DEG, 6.0 * DEG};
+        sleepSphinxBase_.legFL = {7.0, 1.8, 32.0, 0.0};
+        sleepSphinxBase_.legFR = {-7.0, 0.0, 27.0, 0.0};
+        sleepSphinxBase_.legBL = {15.0, 0.0, -4.0, 0.8};
+        sleepSphinxBase_.legBR = {-15.0, 0.0, -4.0, 0.8};
+        sleepSphinxBase_.tail.lift = -5.0 * DEG; sleepSphinxBase_.tail.side = 68.0 * DEG;
+        sleepSphinxBase_.tail.curlUp = 0.0; sleepSphinxBase_.tail.curlSide = 175.0 * DEG;
+        sleepSphinxBase_.eyes.open = 0.0;
+        sleepSphinxBase_.shadow.scale = 1.06;
 
         // lieDown sequence (fq)
         {
@@ -777,6 +882,66 @@ private:
         return V;
     }
 
+    // Alternate sleeping pose: the cat sprawls out flat like a pancake,
+    // forelegs stretched ahead and hind legs trailing behind. It still
+    // breathes slowly and twitches a paw or ear while the Zzz marks drift up.
+    CatPose evalSleepPancake(double q) const {
+        CatPose V = sleepPancakeBase_;
+        double r = 0.5 - 0.5 * tcos(q);
+        V.root.squash = 1.0 + 0.032 * r;
+        V.chest.y += 1.0 * r;
+        V.pelvis.y += 0.8 * r;
+        V.head.y += 0.55 * (0.5 - 0.5 * tcos(q - 0.08));
+        V.tail.curlSide += 5.0 * DEG * r;
+        double g = bump(q, 0.30, 0.035) + 0.6 * bump(q, 0.72, 0.035);
+        V.earL.splay += 13.0 * DEG * g;
+        V.earR.pitch += 9.0 * DEG * bump(q, 0.68, 0.035);
+        // A lazy sleeping paw flex: one forepaw opens and closes once per loop.
+        double f = bump(q, 0.52, 0.08);
+        V.legFL.y += 1.6 * f;
+        V.legFL.curl += 0.18 * f;
+        V.legFR.y += 0.8 * bump(q, 0.58, 0.07);
+        V.fx.zzz = 1.0;
+        V.fx.phase = q;
+        return V;
+    }
+
+    // Round "loaf" sleep: paws tucked in, tail wrapped close.
+    CatPose evalSleepLoaf(double q) const {
+        CatPose V = sleepLoafBase_;
+        double r = 0.5 - 0.5 * tcos(q);
+        V.root.squash = 1.0 + 0.040 * r;
+        V.chest.y += 0.9 * r;
+        V.pelvis.y += 0.7 * r;
+        V.head.y += 0.5 * (0.5 - 0.5 * tcos(q - 0.08));
+        V.tail.curlSide += 4.0 * DEG * r;
+        double g = bump(q, 0.34, 0.035) + 0.6 * bump(q, 0.77, 0.035);
+        V.earL.splay += 12.0 * DEG * g;
+        V.earR.pitch += 8.0 * DEG * bump(q, 0.7, 0.035);
+        V.fx.zzz = 1.0;
+        V.fx.phase = q;
+        return V;
+    }
+
+    // Sphinx sleep: forepaws stretched out, chin dipping gently as it dozes.
+    CatPose evalSleepSphinx(double q) const {
+        CatPose V = sleepSphinxBase_;
+        double r = 0.5 - 0.5 * tcos(q);
+        V.root.squash = 1.0 + 0.025 * r;
+        V.chest.y += 0.9 * r;
+        V.head.y += 0.6 * (0.5 - 0.5 * tcos(q - 0.08));
+        V.head.pitch += 0.022 * r;
+        V.tail.curlSide += 4.0 * DEG * r;
+        double f = bump(q, 0.55, 0.07);
+        V.legFL.z += 1.4 * f;
+        V.legFR.z += 1.0 * bump(q, 0.61, 0.07);
+        V.earL.pitch += 7.0 * DEG * bump(q, 0.36, 0.035);
+        V.earR.pitch += 6.0 * DEG * bump(q, 0.75, 0.035);
+        V.fx.zzz = 1.0;
+        V.fx.phase = q;
+        return V;
+    }
+
     CatPose evalLieDown(double q) const {
         CatPose V = lieDownSeq_.eval(q);
         V.eyes.open *= 1.0 - bump(q, 0.33, 0.045);
@@ -937,7 +1102,7 @@ private:
     }
 
     std::array<ClipMeta, static_cast<size_t>(ClipId::Count)> metas_{};
-    CatPose yq_, idle0_, sitBase_, sleepBase_, sleep0_, rollBase_;
+    CatPose yq_, idle0_, sitBase_, sleepBase_, sleep0_, sleepPancakeBase_, sleepLoafBase_, sleepSphinxBase_, rollBase_;
     ClipSeq lieDownSeq_, wakeSeq_, pawLWide_, pawLNarrow_, pawRWide_, pawRNarrow_, pawBothSeq_, purrSeq_, spinSeq_;
     std::array<double, 201> spinTable_{};
 };

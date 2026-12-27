@@ -65,6 +65,12 @@ struct RasterScratch {
             }
         }
     }
+
+    void release() {
+        std::vector<float>().swap(cover);
+        std::vector<uint8_t>().swap(clipMask);
+        coverW = coverH = 0;
+    }
 };
 
 // Premultiplied BGRA32 software 2D vector canvas with exact analytic
