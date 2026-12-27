@@ -79,18 +79,13 @@ constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
 constexpr UINT IDM_COMPANION_VISIBLE = 1050;
 constexpr UINT IDM_COMPANION_LOCKED  = 1051;
-constexpr UINT IDM_COMPANION_SIMPLE  = 1052;
 constexpr UINT IDM_COMPANION_NAME    = 1053;
-constexpr UINT IDM_COMPANION_FONT    = 1054;
-constexpr UINT IDM_COLOR_AUTO        = 1055;
 constexpr UINT IDM_TRAY_SETTINGS     = 1056;
 constexpr UINT IDM_PIN_CAT           = 1057;
 constexpr UINT IDM_HIDE_CAT          = 1058;
 constexpr UINT IDM_MUSIC_NOD         = 1059;
 constexpr UINT IDM_COAT_LUOXIAOHEI   = 1060;
 constexpr UINT IDM_COAT_COW          = 1062;
-constexpr UINT IDM_COLOR_BASE        = 1100; // 24 basic colors, IDs 1100..1123
-constexpr UINT IDM_FONT_SPACING_BASE = 1130; // 0=off, then 1..4 DIP
 constexpr UINT IDM_TASKBAR_TEXT_VISIBLE       = 1160;
 constexpr UINT IDM_TASKBAR_TEXT_LOCKED        = 1161;
 constexpr UINT IDM_TASKBAR_TEXT_EDIT          = 1162;
@@ -2474,42 +2469,8 @@ struct App {
         if (companionMenu) {
             addChoiceTo(companionMenu, IDM_COMPANION_VISIBLE, L"任务栏陪伴组件", companion.visiblePref());
             addChoiceTo(companionMenu, IDM_COMPANION_LOCKED, L"固定组件在任务栏", companion.locked());
-            addChoiceTo(companionMenu, IDM_COMPANION_SIMPLE, L"简化任务栏文字", companion.simple());
             AppendMenuW(companionMenu, MF_STRING, IDM_COMPANION_NAME, L"自定义猫名…");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(companionMenu), L"陪伴组件");
-        }
-        HMENU fontSettingsMenu = CreatePopupMenu();
-        if (fontSettingsMenu) {
-            AppendMenuW(fontSettingsMenu, MF_STRING, IDM_COMPANION_FONT, L"选择字体…");
-            AppendMenuW(fontSettingsMenu, MF_SEPARATOR, 0, nullptr);
-            HMENU colorMenu = CreatePopupMenu();
-            if (colorMenu) {
-                std::wstring currentColor = companion.color();
-                AppendMenuW(colorMenu, MF_STRING | (_wcsicmp(currentColor.c_str(), L"auto") == 0 ? MF_CHECKED : MF_UNCHECKED),
-                            IDM_COLOR_AUTO, L"自动（跟随任务栏明暗）");
-                AppendMenuW(colorMenu, MF_SEPARATOR, 0, nullptr);
-                const auto& colors = companion::palette();
-                for (int i = 0; i < static_cast<int>(colors.size()); ++i) {
-                    std::wstring label = std::wstring(colors[i].name) + L"  " + colors[i].hex;
-                    AppendMenuW(colorMenu,
-                                MF_STRING | (_wcsicmp(currentColor.c_str(), colors[i].hex) == 0 ? MF_CHECKED : MF_UNCHECKED),
-                                IDM_COLOR_BASE + static_cast<UINT>(i), label.c_str());
-                }
-                AppendMenuW(fontSettingsMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(colorMenu), L"文字颜色");
-            }
-            HMENU spacingMenu = CreatePopupMenu();
-            if (spacingMenu) {
-                static const double spacingValues[] = {0.0, 1.0, 2.0, 3.0, 4.0};
-                double currentSpacing = companion.letterSpacing();
-                for (int i = 0; i < 5; ++i) {
-                    std::wstring label = (i == 0) ? L"关闭" : (std::to_wstring(i) + L" px");
-                    AppendMenuW(spacingMenu,
-                                MF_STRING | (std::fabs(currentSpacing - spacingValues[i]) < 0.01 ? MF_CHECKED : MF_UNCHECKED),
-                                IDM_FONT_SPACING_BASE + static_cast<UINT>(i), label.c_str());
-                }
-                AppendMenuW(fontSettingsMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(spacingMenu), L"字体间隔调整");
-            }
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fontSettingsMenu), L"字体设置");
         }
         HMENU taskbarTextMenu = CreatePopupMenu();
         if (taskbarTextMenu) {
@@ -3896,27 +3857,9 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             g_app->refreshCompanion();
                         }
                         break;
-                    case IDM_COMPANION_SIMPLE:
-                        if (g_app->companionReady) {
-                            g_app->companion.toggleSimple();
-                            g_app->refreshCompanion();
-                        }
-                        break;
                     case IDM_COMPANION_NAME:
                         if (g_app->companionReady) {
                             g_app->companion.editCurrentName(hwnd);
-                            g_app->refreshCompanion();
-                        }
-                        break;
-                    case IDM_COMPANION_FONT:
-                        if (g_app->companionReady) {
-                            g_app->companion.chooseFont(hwnd);
-                            g_app->refreshCompanion();
-                        }
-                        break;
-                    case IDM_COLOR_AUTO:
-                        if (g_app->companionReady) {
-                            g_app->companion.setColorAuto();
                             g_app->refreshCompanion();
                         }
                         break;
@@ -4024,14 +3967,6 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             if (g_app->ctrl) g_app->ctrl->setSleepDelaySeconds(g_app->sleepDelay);
                             g_app->savePrefs();
                             redrawNow = true;
-                        } else if (g_app->companionReady && code >= IDM_COLOR_BASE && code < IDM_COLOR_BASE + 24) {
-                            g_app->companion.setPaletteColor(static_cast<int>(code - IDM_COLOR_BASE));
-                            g_app->refreshCompanion();
-                        } else if (g_app->companionReady && code >= IDM_FONT_SPACING_BASE &&
-                                   code < IDM_FONT_SPACING_BASE + 5) {
-                            static const double spacingValues[] = {0.0, 1.0, 2.0, 3.0, 4.0};
-                            g_app->companion.setLetterSpacing(spacingValues[code - IDM_FONT_SPACING_BASE]);
-                            g_app->refreshCompanion();
                         } else if (g_app->taskbarTextReady && code >= IDM_TASKBAR_TEXT_COLOR_BASE &&
                                    code < IDM_TASKBAR_TEXT_COLOR_BASE + 24) {
                             g_app->taskbarText.setSolidColor(static_cast<int>(code - IDM_TASKBAR_TEXT_COLOR_BASE));
@@ -4793,8 +4728,9 @@ int runSelfTest(HINSTANCE hInst) {
 
     bool timeOk = true;
     {
-        // The long-press bubble was removed from the product UI in 1.1.12;
-        // keep its internal regression coverage enabled only for this test.
+        // The long-press bubble was removed from the product UI in 1.1.12.
+        // Keep its internal regression coverage enabled only for this test;
+        // 1.0.6 also removed the taskbar companionship-day display and live tracking.
         app.longPressTime = true;
         if (companion::formatCompanionTime(0.0) != L"0H0Min" ||
             companion::formatCompanionTime(59.9) != L"0H0Min" ||
@@ -4804,18 +4740,20 @@ int runSelfTest(HINSTANCE hInst) {
         std::wstring tmpTime = getExeDir() + L"\\build\\selftest_companion_time.txt";
         {
             std::ofstream f(std::filesystem::path(tmpTime), std::ios::binary | std::ios::trunc);
-            f << "name0=" << companion::wideToUtf8(L"黑猫") << "\ntime0=3725.500\n";
+            f << "name0=" << companion::wideToUtf8(L"黑猫")
+              << "\nsimple=1\ndays0=2026-01-01,2026-01-02\ntime0=3725.500\n";
         }
         companion::Overlay ov;
         if (!ov.create(hInst, tmpTime)) {
             timeOk = false;
         } else {
             ov.start(cat::CatCoat::Black);
+            if (ov.activeCompanionText() != L"黑猫") timeOk = false; // 1.0.6: taskbar shows the name only
             if (ov.activeTimeText() != L"1H2Min") timeOk = false;
             Sleep(1050);
             ov.update(false);
             double beforeSave = ov.state().cats[0].companionSeconds;
-            if (!(beforeSave > 3726.3 && beforeSave < 3727.2)) timeOk = false;
+            if (std::fabs(beforeSave - 3725.5) > 0.01) timeOk = false; // legacy value must not keep ticking
             ov.destroy();
         }
         {

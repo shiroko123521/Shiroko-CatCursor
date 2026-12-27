@@ -72,8 +72,10 @@ inline std::wstring defaultName(int idx) {
 
 struct CatInfo {
     std::wstring name;
+    // Legacy fields kept so old companion.txt files still parse. 1.0.6 stopped
+    // displaying and accumulating companionship days/time.
     std::vector<std::wstring> days;
-    double companionSeconds = 0.0; // cumulative active runtime for this companion
+    double companionSeconds = 0.0;
 };
 
 inline std::wstring formatCompanionTime(double seconds) {
@@ -87,7 +89,7 @@ inline std::wstring formatCompanionTime(double seconds) {
 struct State {
     bool visible = true;
     bool locked = false;
-    bool simple = false;
+    bool simple = false; // legacy preference (the simplified-text option was removed in 1.0.6)
     std::wstring color = L"auto";
     std::wstring fontFace = L"Microsoft YaHei UI";
     double fontPt = 9.0;
@@ -220,11 +222,6 @@ public:
     }
 
     void destroy() {
-        if (activeIndex_ >= 0 && !path_.empty()) {
-            accumulateCompanionTime();
-            save();
-            unsavedTime_ = 0.0;
-        }
         if (dragging_) {
             dragging_ = false;
             if (hwnd_) ReleaseCapture();
@@ -242,9 +239,6 @@ public:
         int idx = coatIndex(coat);
         if (idx < 0) return;
         activeIndex_ = idx;
-        lastTimeTick_ = std::chrono::steady_clock::now();
-        hasTimeTick_ = true;
-        if (addDay(idx, todayIso())) save();
     }
 
     std::wstring activeTimeText() const {
@@ -252,28 +246,18 @@ public:
         return formatCompanionTime(state_.cats[activeIndex_].companionSeconds);
     }
 
+    std::wstring activeCompanionText() const { return buildText(); }
+
     void selectCoat(cat::CatCoat oldCoat, cat::CatCoat newCoat) {
-        accumulateCompanionTime();
-        int oldIdx = coatIndex(oldCoat);
+        (void)oldCoat;
         int newIdx = coatIndex(newCoat);
         if (newIdx < 0) return;
-        bool changed = false;
-        if (activeIndex_ >= 0) {
-            int handled = activeIndex_;
-            changed |= addDay(handled, todayIso());
-            (void)oldIdx;
-        }
         activeIndex_ = newIdx;
-        changed |= addDay(newIdx, todayIso());
-        save();
-        (void)changed;
     }
 
     // Marks the active day and updates/positions the overlay. allowDisplay is false
     // while a fullscreen game/video is auto-silencing the cat.
     void update(bool allowDisplay) {
-        accumulateCompanionTime();
-        if (hwnd_ && activeIndex_ >= 0 && addDay(activeIndex_, todayIso())) save();
         if (dragging_) return;
         if (!hwnd_ || !allowDisplay || !state_.visible || activeIndex_ < 0) {
             hideWindow();
@@ -616,48 +600,10 @@ private:
     POINT dragStartCursor_{};
     double dpiScale_ = 1.0;
     std::wstring lastKey_;
-    std::chrono::steady_clock::time_point lastTimeTick_{};
-    bool hasTimeTick_ = false;
-    double unsavedTime_ = 0.0;
-
-    void accumulateCompanionTime() {
-        auto now = std::chrono::steady_clock::now();
-        if (!hasTimeTick_) {
-            lastTimeTick_ = now;
-            hasTimeTick_ = true;
-            return;
-        }
-        double dt = std::chrono::duration<double>(now - lastTimeTick_).count();
-        lastTimeTick_ = now;
-        if (!(dt > 0.0)) return;
-        // A timer can arrive late (system sleep/standby). Do not turn a long gap
-        // into apparent companionship time; retain at most a small catch-up.
-        dt = std::min(dt, 2.0);
-        if (activeIndex_ < 0 || activeIndex_ >= CatCount) return;
-        state_.cats[activeIndex_].companionSeconds += dt;
-        unsavedTime_ += dt;
-        if (unsavedTime_ >= 5.0) {
-            save();
-            unsavedTime_ = 0.0;
-        }
-    }
-
     std::wstring buildText() const {
         if (activeIndex_ < 0) return {};
         const CatInfo& c = state_.cats[activeIndex_];
-        int days = static_cast<int>(c.days.size());
-        std::wstring name = c.name.empty() ? defaultName(activeIndex_) : c.name;
-        if (state_.simple) return name + std::to_wstring(days) + L"天";
-        return name + L"已陪伴" + std::to_wstring(days) + L"天";
-    }
-
-    bool addDay(int idx, const std::wstring& date) {
-        if (idx < 0 || idx >= CatCount || !validDate(date)) return false;
-        auto& days = state_.cats[idx].days;
-        if (std::find(days.begin(), days.end(), date) != days.end()) return false;
-        days.push_back(date);
-        std::sort(days.begin(), days.end());
-        return true;
+        return c.name.empty() ? defaultName(activeIndex_) : c.name;
     }
 
     bool load() {
