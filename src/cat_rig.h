@@ -39,6 +39,14 @@ public:
         double y = 0;
         double scale = 1.0;
         CatCoat coat = CatCoat::Black;
+        bool customColors = false;
+        RGBA customFur{244, 162, 75, 255};
+        RGBA customPattern{196, 94, 26, 255};
+        RGBA customEye{74, 31, 6, 255};
+        RGBA customPupil{43, 22, 8, 255};
+        RGBA customAccent{88, 52, 39, 255};
+        double customPupilScale = 0.55;
+        int customPatternStyle = 1; // 0 solid, 1 tabby stripes, 2 cow patches, 3 calico patches
         bool hasView = false;
         double view[4] = {0, 0, 0, 0};
         bool shadow = true;
@@ -57,7 +65,7 @@ public:
     }
 
     void draw(Canvas2D& ctx, const CatPose& Q, const DrawOpts& opts) {
-        const CoatPalette& pal = (opts.coat == CatCoat::Orange) ? ORANGE_PAL
+        const CoatPalette& basePal = (opts.coat == CatCoat::Orange) ? ORANGE_PAL
                                : (opts.coat == CatCoat::Calico) ? CALICO_PAL
                                : (opts.coat == CatCoat::Jianzhou) ? JIANZHOU_PAL
                                : (opts.coat == CatCoat::Ragdoll) ? RAGDOLL_PAL
@@ -68,6 +76,24 @@ public:
                                : (opts.coat == CatCoat::LuoXiaohei) ? LUOXIAOHEI_PAL
                                : (opts.coat == CatCoat::Cow) ? COW_PAL
                                                                 : BLACK_PAL;
+        CoatPalette customPal{};
+        if (opts.customColors) {
+            // Recolor a procedural template while keeping its full original
+            // animated geometry, shading, face and outlines intact.
+            customPal = ORANGE_PAL;
+            customPal.fur = opts.customFur;
+            customPal.rim = opts.customPattern;
+            customPal.stripe = opts.customPattern;
+            customPal.eye = opts.customEye;
+            customPal.pupil = opts.customPupil;
+            customPal.hasPupil = true;
+            customPal.lid = opts.customPattern;
+            customPal.custom = true;
+            customPal.customAccent = opts.customAccent;
+            customPal.customPupilScale = opts.customPupilScale;
+            customPal.hasStripe = opts.customPatternStyle == 1;
+        }
+        const CoatPalette& pal = opts.customColors ? customPal : basePal;
         double J = opts.scale;
         double G = J * std::max(1.0, ctx.getTransformScale());
         bool hi = (G > 3.0);
@@ -177,6 +203,9 @@ private:
         bool hasCheek;
         bool luoStyle; // 罗小黑: huge round white-ring eyes, big lime inner ears
         bool cowStyle; // 奶牛猫: lime-green iris with slit pupils, feathered black-and-white coat
+        bool custom;
+        RGBA customAccent;
+        double customPupilScale;
     };
 
     static constexpr RGBA COL_INK     = RGBA::fromHex(0x050505);
@@ -1744,8 +1773,8 @@ private:
 
     // Calico and Jianzhou share the same depth ordering and white socks.
     void drawPatchedCoat(Canvas2D& ctx, const SolvedRig& rig, const CoatPalette& pal, bool hi) {
-        const RGBA colOrange = RGBA::fromHex(0xEE8E35); // Exact ginger orange matching ORANGE_PAL
-        const RGBA colBlack  = RGBA::fromHex(0x231F1E); // Rich warm ink-charcoal matching BLACK_PAL
+        const RGBA colOrange = pal.custom ? pal.stripe : RGBA::fromHex(0xEE8E35); // Exact ginger orange matching ORANGE_PAL
+        const RGBA colBlack  = pal.custom ? pal.customAccent : RGBA::fromHex(0x231F1E); // Rich warm ink-charcoal matching BLACK_PAL
         const RGBA colWhite  = pal.fur;                 // Warm milk-white (#EBE5D9)
 
         // Build 3D torso ellipsoid frame anchored to pelvis -> chest spine
@@ -2765,7 +2794,8 @@ private:
                 int okCnt = 0;
                 for (const auto& pt : qA) if (pt.ok) ++okCnt;
                 if (okCnt > 5) {
-                    ctx.setFillStyle(pal.pupil);
+                    // Eyeball / iris base (user-defined eye-white or iris color).
+                    ctx.setFillStyle(pal.custom ? pal.eye : pal.pupil);
                     ctx.beginPath();
                     bool first = true;
                     for (const auto& pt : qA) {
@@ -2775,6 +2805,24 @@ private:
                     }
                     ctx.closePath();
                     ctx.fill();
+                    if (pal.custom) {
+                        // Independent pupil color and size, centered in the eye
+                        // and following the original gaze/blink transform.
+                        double ps = clamp(pal.customPupilScale, 0.15, 1.0);
+                        ctx.setFillStyle(pal.pupil);
+                        ctx.beginPath();
+                        first = true;
+                        for (int k = 0; k < 24; ++k) {
+                            double ang = static_cast<double>(k) / 24.0 * TAU;
+                            DecalPt pt = W.eval(std::cos(ang) * eyeR * ps * 0.92,
+                                                u + std::sin(ang) * eyeR * ps * 0.92);
+                            if (!pt.ok) continue;
+                            if (first) { ctx.moveTo(pt.u, pt.v); first = false; }
+                            else ctx.lineTo(pt.u, pt.v);
+                        }
+                        ctx.closePath();
+                        ctx.fill();
+                    }
                 }
             }
             strokeDecal(ctx, qA, true, eyeW * mix(1.0, 1.12, c), minW);

@@ -10,6 +10,8 @@
 
 #include <windows.h>
 #include <commdlg.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <shellapi.h>
 #include <psapi.h>
 
@@ -22,6 +24,9 @@
 #include "laser.h"
 #include "taskbar_helpers.h"
 #include "audio_nod.h"
+#if defined(_MSC_VER)
+#pragma comment(lib, "gdiplus.lib")
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -84,6 +89,7 @@ constexpr UINT IDM_HIDE_CAT          = 1058;
 constexpr UINT IDM_MUSIC_NOD         = 1059;
 constexpr UINT IDM_COAT_LUOXIAOHEI   = 1060;
 constexpr UINT IDM_COAT_COW          = 1062;
+constexpr UINT IDM_CREATIVE_WORKSHOP = 1065;
 constexpr UINT IDM_TASKBAR_TEXT_VISIBLE       = 1160;
 constexpr UINT IDM_TASKBAR_TEXT_LOCKED        = 1161;
 constexpr UINT IDM_TASKBAR_TEXT_EDIT          = 1162;
@@ -102,6 +108,427 @@ constexpr UINT IDM_SLEEP_DELAY_BASE           = 1320;
 constexpr int kSleepDelayValues[]             = {5, 15, 30, 60, 120, 300, 600}; // seconds
 constexpr UINT IDM_CAT_OPACITY_BASE           = 1340;
 constexpr int kCatOpacityValues[]             = {100, 90, 80, 70, 60, 50, 40, 30, 20, 10};
+constexpr int kRaiseMaxLevel                  = 80;
+constexpr int kRaiseBaseNeed                  = 50;
+constexpr UINT IDM_RAISE_TOGGLE               = 1350;
+constexpr UINT IDM_RAISE_FEED_BASE            = 1360;
+constexpr UINT IDM_RAISE_PANEL_OPACITY_BASE   = 1380;
+constexpr UINT IDM_RAISE_ACHIEVEMENT_BASE     = 1400;
+constexpr UINT IDM_RAISE_DAILY_BASE           = 1420;
+constexpr UINT IDM_RAISE_BACKUP               = 1430;
+constexpr UINT IDM_RAISE_RESTORE              = 1431;
+constexpr int kRaisePanelOpacityValues[]      = {100, 80, 60, 40, 20}; // 100 = opaque, default 80
+bool isRaisePanelOpacityOption(int value) {
+    for (int option : kRaisePanelOpacityValues) {
+        if (option == value) return true;
+    }
+    return false;
+}
+
+struct RaiseProgress {
+    int level = 1;
+    unsigned long long exp = 0;
+    unsigned long long need = 50;
+};
+
+unsigned long long raiseNeedForLevel(int level) {
+    if (level < 1) level = 1;
+    if (level > kRaiseMaxLevel) level = kRaiseMaxLevel;
+    unsigned long long need = kRaiseBaseNeed;
+    for (int i = 1; i < level; ++i)
+        need = static_cast<unsigned long long>(std::llround(static_cast<double>(need) * 1.15));
+    return need;
+}
+
+RaiseProgress raiseProgressFor(unsigned long long totalXp) {
+    RaiseProgress p;
+    while (p.level < kRaiseMaxLevel) {
+        p.need = raiseNeedForLevel(p.level);
+        if (totalXp < p.need) break;
+        totalXp -= p.need;
+        ++p.level;
+    }
+    p.need = raiseNeedForLevel(p.level);
+    p.exp = (p.level >= kRaiseMaxLevel) ? p.need : std::min(totalXp, p.need);
+    return p;
+}
+
+struct RaiseFood {
+    const wchar_t* name;
+    unsigned long long exp;
+    unsigned long long price;
+};
+constexpr RaiseFood kRaiseFoods[] = {
+    {L"小鱼干", 5, 5},
+    {L"猫条", 10, 8},
+    {L"猫粮", 15, 10},
+    {L"鸡肉冻干", 25, 15},
+    {L"猫罐头", 40, 22},
+    {L"三文鱼", 60, 30},
+    {L"豪华猫饭", 100, 45},
+    {L"帝王蟹腿", 240, 90},
+};
+
+struct RaiseTitle { int level; const wchar_t* name; };
+constexpr RaiseTitle kRaiseTitles[] = {
+    {1, L"初来乍到"}, {3, L"见习铲屎官"}, {5, L"毛线球学徒"}, {10, L"猫语初学者"},
+    {20, L"资深猫奴"}, {30, L"小鱼干鉴赏家"}, {40, L"午睡研究员"},
+    {50, L"猫毛收藏家"}, {60, L"御用铲屎官"}, {70, L"猫语十级学者"}, {80, L"传说级猫友"},
+};
+inline const wchar_t* raiseTitleFor(int level) {
+    const wchar_t* name = kRaiseTitles[0].name;
+    for (const auto& t : kRaiseTitles) if (level >= t.level) name = t.name;
+    return name;
+}
+
+struct RaiseAchievementDef { const wchar_t* name; int kind; unsigned long long target; unsigned reward; };
+constexpr RaiseAchievementDef kRaiseAchievements[] = {
+    {L"第一口美味", 0, 1, 10},
+    {L"小小美食家", 0, 10, 30},
+    {L"投喂达人", 0, 50, 120},
+    {L"一小时陪伴", 1, 3600000ULL, 20},
+    {L"长情陪伴", 1, 36000000ULL, 120},
+    {L"亲密伙伴", 2, 5, 50},
+    {L"默契搭档", 2, 20, 150},
+    {L"传说挚友", 2, 80, 500},
+};
+
+struct RaiseDailyDef { const wchar_t* name; int kind; unsigned long long target; unsigned reward; };
+constexpr RaiseDailyDef kRaiseDailyTasks[] = {
+    {L"今日投喂 1 次", 0, 1, 5},
+    {L"今日投喂 3 次", 0, 3, 15},
+    {L"今日陪伴 30 分钟", 1, 1800000ULL, 20},
+};
+
+// 16x16 hand-drawn pixel-art food icons. Fully transparent pixels use a zero ARGB quad;
+// edges stay hard so the icons keep their pixel-art look at menu size.
+static HBITMAP makeRaiseFoodIconBitmap(int kind) {
+    static const char* const icons[8][16] = {
+        {
+            "................",
+            "................",
+            "................",
+            "...KKKKKKKKKK...",
+            "..KBBBBBBBBBBK..",
+            ".KBBbBBBBbBBBK..",
+            ".KBbBBBBBBbBBK..",
+            ".KBBBBBBBBBBBBK.",
+            ".KOOOOOOOOOOOOK.",
+            "..KOOOOOOOOOOK..",
+            "..KRRRRRRRRRRK..",
+            "..KRRWWWWWWRRK..",
+            "...KRRRRRRRRK...",
+            "....KKKKKKKK....",
+            "................",
+            "................",
+        },
+        {
+            "................",
+            ".....KKKKKK.....",
+            "....KYYYYYYK....",
+            "....KOOOOPOK....",
+            "....KOOPOOOK....",
+            "....KOOOPOOK....",
+            "....KOOOOPOK....",
+            "....KPOOOOOK....",
+            "....KOOOPOOK....",
+            "....KOOOOPOK....",
+            "....KRRRRRRK....",
+            "....KRWWWRRK....",
+            "....KRRRRRRK....",
+            ".....KKKKKK.....",
+            "................",
+            "................",
+        },
+        {
+            "................",
+            "................",
+            "......KKKKKK....",
+            "....KKYYyYYyKK..",
+            "..KKYYyYYyYYYyK.",
+            "..KYYWKKYYYyYYK.",
+            "KYYYYKKYKKYYYyYK",
+            "KYYyYYKYYKyyYYYK",
+            "KyyYYYYYyYYYYyK.",
+            "..KyyYYyYYYyyK..",
+            "...KKyYYYYyKK...",
+            ".....KKyyKK.....",
+            ".......KK.......",
+            "................",
+            "................",
+            "................",
+        },
+        {
+            "................",
+            "................",
+            "....KKKK........",
+            "...KWWWWK..KKK..",
+            "..KWWyyWWKKWWWK.",
+            "..KWyyyyWKWWyyK.",
+            "..KWyyyyWKWyyyK.",
+            "..KWWyyWWKWWyWK.",
+            "...KWWWWK.KWWWK.",
+            "....KKKK...KKK..",
+            "..KKK.KKKKK.....",
+            "..KWWKKWWyyWK...",
+            "..KWyyWWyyyyK...",
+            "..KWWyyWWyyWK...",
+            "...KWWWWWWWWK...",
+            "....KKKKKKKK....",
+        },
+        {
+            "................",
+            ".....KKKKKK.....",
+            "...KKGGGGGGKK...",
+            "..KGGggggggGGK..",
+            "..KgrrrrrrrrrK..",
+            "..KGRRRRRRRRRK..",
+            "..KGRROOORRRRK..",
+            "..KGRROOOORRRK..",
+            "..KGRROOORRRRK..",
+            "..KGRRRRRRRRRK..",
+            "..KggggggggggK..",
+            "...KGGGGGGGGK...",
+            "....KKKKKKKK....",
+            "................",
+            "................",
+            "................",
+        },
+        {
+            "................",
+            "................",
+            "....KKKKKKKK....",
+            "...KNNNNNNNNK...",
+            "..KNNnNNnNNnNK..",
+            "..KNNNnNNnNNNK..",
+            "..KNNnNNnNNnNK..",
+            "..KNNNNNNNNNNK..",
+            "...KNNnNNnNNK...",
+            "...KNNNnNNnNK...",
+            "....KNNNnNNK....",
+            ".....KNNNNK.....",
+            "......KKKK......",
+            "................",
+            "................",
+            "................",
+        },
+        {
+            "................",
+            "................",
+            "....KKKKKKKK....",
+            "..KKYYYYYYYYKK..",
+            "..KYYVVVBBBBYK..",
+            "..KYYVVVBBBBYK..",
+            "..KYYVVVOOBBYK..",
+            "..KYYVVVOOBBYK..",
+            "..KYYPPVVVVBBYK.",
+            "..KYYPPPPVVBBYK.",
+            "..KYYPPVVVVBBYK.",
+            "..KYYYYYYYYYYK..",
+            "...KGGGGGGGGK...",
+            "....KKKKKKKK....",
+            "................",
+            "................",
+        },
+        {
+            "................",
+            "................",
+            "..KK.....KK.....",
+            "..KRRK..KRRK....",
+            "..KRRRK.KRRRK...",
+            "...KRRRKKRRRK...",
+            "....KRRRRRRK....",
+            ".....KRRRRRK....",
+            "....KRRRRRRK....",
+            "...KRRRRRRRRK...",
+            "...KRRWWWWWRK...",
+            "...KRWRRRRRRK...",
+            "....KRRRRRRK....",
+            ".....KKRRKK.....",
+            ".......KK.......",
+            "................",
+        },
+    };
+    if (kind < 0 || kind >= 8) return nullptr;
+    // kRaiseFoods is ordered from cheapest to most expensive; the drawings above
+    // keep the original three-food order first (bowl, tube, fish).
+    static const int artOrder[8] = {2, 1, 0, 3, 4, 5, 6, 7};
+    kind = artOrder[kind];
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = 16; bi.bmiHeader.biHeight = -16;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); return nullptr; }
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            uint32_t c = 0;
+            switch (icons[kind][y][x]) {
+                case 'K': c = 0xFF38271Fu; break;
+                case 'B': c = 0xFFA46E42u; break;
+                case 'b': c = 0xFF69432Au; break;
+                case 'O': c = 0xFFEF9A3Fu; break;
+                case 'o': c = 0xFFFFCD6Eu; break;
+                case 'R': c = 0xFFD95753u; break;
+                case 'r': c = 0xFFA43939u; break;
+                case 'Y': c = 0xFFFCCF68u; break;
+                case 'y': c = 0xFFDFA541u; break;
+                case 'W': c = 0xFFFFF8E6u; break;
+                case 'G': c = 0xFFAFC2CEu; break;
+                case 'g': c = 0xFFE3EDF2u; break;
+                case 'P': c = 0xFFF993ACu; break;
+                case 'V': c = 0xFF77B168u; break;
+                case 'N': c = 0xFFF8826Cu; break;
+                case 'n': c = 0xFFFFBC9Fu; break;
+                default: break;
+            }
+            static_cast<uint32_t*>(bits)[y * 16 + x] = c;
+        }
+    }
+    return bmp;
+}
+
+
+static HBITMAP makeRaiseAchievementIconBitmap(int kind) {
+    if (kind == 0) return makeRaiseFoodIconBitmap(0); // 小鱼干：第一口美味
+    if (kind == 1) return makeRaiseFoodIconBitmap(2); // 猫碗：小小美食家
+    static const char* const trophy[16] = {
+        "................",
+        "....KKKKKKKK....",
+        "...KYYYYYYYYK...",
+        "..KYYWYYYYYYyK..",
+        "..KYYWYYYYYYyK..",
+        "..KYYYYYYYYyyK..",
+        "...KYYYYYYYYK...",
+        "....KYYYYYYK....",
+        ".....KYYYYK.....",
+        "......KYYK......",
+        ".......KK.......",
+        "......KYYK......",
+        ".....KRRRRK.....",
+        "....KRRRRRRK....",
+        "....KKKKKKKK....",
+        "................",
+    };
+    static const char* const clock[16] = {
+        "................",
+        ".....KKKKKK.....",
+        "...KKggggggKK...",
+        "..KggWWggggggK..",
+        "..KgWggggggggK..",
+        ".KgggKKggggggK..",
+        ".KgggKggggggggK.",
+        ".KgggKgggggKKgK.",
+        ".KgggKggggggggK.",
+        ".KgggKKKKKggggK.",
+        "..KggggggggggK..",
+        "..KgggggggggK...",
+        "...KKggggggKK...",
+        ".....KKKKKK.....",
+        "................",
+        "................",
+    };
+    static const char* const hourglass[16] = {
+        "................",
+        "...KKKKKKKKKK...",
+        "...KWWWWWWWWK...",
+        "...KggggggggK...",
+        "...KgYyYYyygK...",
+        "....KgYyYYgK....",
+        ".....KgYYgK.....",
+        "......KYYK......",
+        "......KYYK......",
+        ".....KgYYgK.....",
+        "....KgYyyYgK....",
+        "...KggYyyYggK...",
+        "...KggggggggK...",
+        "...KWWWWWWWWK...",
+        "...KKKKKKKKKK...",
+        "................",
+    };
+    static const char* const heart[16] = {
+        "................",
+        "................",
+        "...KKKK..KKKK...",
+        "..KPPPPKKPPPPK..",
+        "..KPPWPPPPPPPK..",
+        "..KPPPPPPPPPPK..",
+        "...KPPPPPPPPK...",
+        "....KPPPPPPK....",
+        ".....KPPPPK.....",
+        "......KPPK......",
+        ".......KK.......",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+    };
+    static const char* const paw[16] = {
+        "................",
+        "................",
+        "...KKK....KKK...",
+        "..KNNNKKKKNNNK..",
+        "..KNNNNNNNNNNK..",
+        "..KNNWNNNNNNNK..",
+        "...KNNNNNNNNK...",
+        "....KKKKKKKK....",
+        "...KKKKKKKKKK...",
+        "..KNNNNNNNNNNK..",
+        "..KNNNNNNNNNNK..",
+        "...KNNNNNNNNK...",
+        "....KKKKKKKK....",
+        "................",
+        "................",
+        "................",
+    };
+    static const char* const crown[16] = {
+        "................",
+        "..K..K....K..K..",
+        "..KK.KK..KK.KK..",
+        "..KYKKYYKKYYYK..",
+        "..KYYYYYYYYYYK..",
+        "..KYYRYYYYRYYK..",
+        "..KYYRYYYYRYYK..",
+        "..KYYYYYYYYYYK..",
+        "..KyYYYYYYYYyK..",
+        "..KyyyyyyyyyyK..",
+        "...KRRRRRRRRK...",
+        "...KRRWRRRRRK...",
+        "...KRRRRRRRRK...",
+        "....KKKKKKKK....",
+        "................",
+        "................",
+    };
+    if (kind < 2 || kind >= 8) return nullptr;
+    static const char* const* arts[6] = {trophy, clock, hourglass, heart, paw, crown};
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = 16; bi.bmiHeader.biHeight = -16;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); return nullptr; }
+    const char* const* art = arts[kind - 2];
+    for (int y = 0; y < 16; ++y) for (int x = 0; x < 16; ++x) {
+        uint32_t c = 0;
+        switch (art[y][x]) {
+            case 'K': c = 0xFF38271Fu; break;
+            case 'Y': c = 0xFFFCCF68u; break;
+            case 'y': c = 0xFFDFA541u; break;
+            case 'W': c = 0xFFFFF8E6u; break;
+            case 'R': c = 0xFFD95753u; break;
+            case 'P': c = 0xFFF993ACu; break;
+            case 'g': c = 0xFFE3EDF2u; break;
+            case 'N': c = 0xFFF8826Cu; break;
+            default: break;
+        }
+        static_cast<uint32_t*>(bits)[y * 16 + x] = c;
+    }
+    return bmp;
+}
+
 
 bool isCursorDistanceOption(int value) {
     for (int option : kCursorDistanceValues) {
@@ -1865,6 +2292,8 @@ bool isFileDragOrigin(POINT pt) {
 }
 
 struct App* g_app = nullptr;
+UINT runGlassTrayPanel(App* app, HMENU root);
+void runCreativeWorkshop(App* app);
 
 struct App {
     HINSTANCE hInst = nullptr;
@@ -1893,9 +2322,51 @@ struct App {
 
     // Settings
     cat::CatCoat coat = cat::CatCoat::Calico;
+    bool customCatEnabled = false;
+    uint32_t customFur = 0xFFF4A24Bu, customPattern = 0xFFC45E1Au, customEye = 0xFFFFF3D6u;
+    uint32_t customPupil = 0xFF2B1608u;
+    int customPupilSize = 55;
+    int customPatternStyle = 1; // 0 solid, 1 tabby, 2 cow patches, 3 calico patchwork
+    int customTemplate = 0;
     int sizeVal = 78; // 55, 78, 116
     int cursorDistance = 0; // 0 = follow at the cursor; otherwise the cat sits below it by N DIP
     int catOpacity = 100; // 10..100 percent, applied to the cat layer only
+    bool raisingEnabled = false; // "养成模式": accrues time, money, feeding and affinity while on
+    unsigned long long raiseActiveMs = 0;   // accumulated active-mode wall time
+    unsigned long long raiseLastWallMs = 0; // system-wall anchor while enabled
+    unsigned long long raiseSavedWallMs = 0;
+    unsigned long long raiseSpent = 0;      // yuan spent on food
+    unsigned long long raiseTotalXp = 0;    // total affection experience earned
+    unsigned long long raiseBonusMoney = 0; // achievement / daily task rewards
+    unsigned long long raiseFeedTotal = 0;
+    unsigned long long raiseFoodCounts[8]{};
+    unsigned long long raiseAchievementMask = 0;
+    unsigned long long raiseDailyActiveMs = 0;
+    unsigned raiseDailyFeedCount = 0;
+    unsigned raiseDailyMask = 0;
+    unsigned raiseDailyDay = 0;
+    int raisePanelOpacity = 80;             // dashboard backdrop opacity %, default matches existing glass
+    std::atomic<bool> raisingPanelShown{false}; // fixed-position dashboard is visible
+    bool raiseHoldArmed = false;            // left button is down and waiting to become a long press
+    double raiseHoldStartMs = 0.0;
+    POINT raiseHoldOrigin{};
+    double raisePanelRefreshMs = 0.0;
+    double raisePanelFadeStartMs = 0.0;
+    int raisePanelFadeAlpha = 255;
+    bool raisePanelFading = false;
+    bool raisePanelDismissArmed = false;    // opening hold has fully released; next click dismisses
+    bool raisePanelPrevLeft = false;
+    unsigned long long raisePanelLastSecond = ~0ULL, raisePanelLastBalance = ~0ULL, raisePanelLastXp = ~0ULL;
+    std::atomic<bool> raisePanelDismissRequested{false};
+    std::atomic<long> raisePanelClickX{-1}, raisePanelClickY{-1};
+    RECT raiseFeedRects[8]{};
+    bool raiseFeedLayoutValid = false;
+    std::wstring raiseToastText;
+    double raiseToastStartMs = 0.0, raiseToastUntilMs = 0.0;
+    std::atomic<unsigned> observedMouseButtons{0}; // updated by the mouse hook; independent of window focus
+    int raisePanelX = 0, raisePanelY = 0, raisePanelBaseW = 0, raisePanelBaseH = 0;
+    std::vector<uint32_t> raisePanelBase;   // frosted background + pixel icons, reused without flicker
+    bool raisePanelLightGlass = false;
     int fpsCap = 0;   // 0 = auto (up to 100Hz, adaptive 15Hz calm), 60, 30
     cat::CursorStyle cursorStyle = cat::CursorStyle::LegacyPack;
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
@@ -2116,6 +2587,19 @@ struct App {
         if (f >> opacitySetting && isCatOpacityOption(opacitySetting)) {
             catOpacity = opacitySetting;
         }
+        int raisingSetting = 0;
+        if (f >> raisingSetting && (raisingSetting == 0 || raisingSetting == 1)) {
+            raisingEnabled = raisingSetting != 0;
+        }
+        unsigned long long raisingValue = 0;
+        if (f >> raisingValue) raiseActiveMs = raisingValue;
+        if (f >> raisingValue) raiseLastWallMs = raisingValue;
+        if (f >> raisingValue) raiseSpent = raisingValue;
+        if (f >> raisingValue) raiseTotalXp = raisingValue;
+        int panelOpacitySetting = 0;
+        if (f >> panelOpacitySetting && isRaisePanelOpacityOption(panelOpacitySetting)) {
+            raisePanelOpacity = panelOpacitySetting;
+        }
         return true;
     }
 
@@ -2135,7 +2619,11 @@ struct App {
           << (musicNodEnabled ? 1 : 0) << "\n" // 1.1.16 nod to music (music apps only)
           << sleepDelay << "\n" // 1.0.4 seconds of pointer stillness before Sleep
           << (sleepCancelled ? 1 : 0) << "\n" // 1.0.4 cancel sleeping (stay awake at Sit)
-          << catOpacity << "\n"; // cat layer opacity percentage
+          << catOpacity << "\n" // cat layer opacity percentage
+          << (raisingEnabled ? 1 : 0) << "\n"
+          << raiseActiveMs << "\n" << raiseLastWallMs << "\n"
+          << raiseSpent << "\n" << raiseTotalXp << "\n"
+          << raisePanelOpacity << "\n";
         f.flush();
         return f.good();
     }
@@ -2191,6 +2679,22 @@ struct App {
             catOpacity = static_cast<int>(v);
             anyLoaded = true;
         }
+        auto readQword = [&](const wchar_t* name, unsigned long long& out) {
+            DWORD64 q = 0; DWORD sz = sizeof(q), tp = 0;
+            if (RegQueryValueExW(key, name, nullptr, &tp, reinterpret_cast<BYTE*>(&q), &sz) == ERROR_SUCCESS &&
+                tp == REG_QWORD && sz == sizeof(q)) { out = q; return true; }
+            return false;
+        };
+        unsigned long long q = 0;
+        if (readQword(L"RaiseActiveMs", q)) { raiseActiveMs = q; anyLoaded = true; }
+        if (readQword(L"RaiseLastWallMs", q)) { raiseLastWallMs = q; anyLoaded = true; }
+        if (readQword(L"RaiseSpent", q)) { raiseSpent = q; anyLoaded = true; }
+        if (readQword(L"RaiseTotalXp", q)) { raiseTotalXp = q; anyLoaded = true; }
+        if (readDword(L"RaisePanelOpacity", v) && isRaisePanelOpacityOption(static_cast<int>(v))) {
+            raisePanelOpacity = static_cast<int>(v);
+            anyLoaded = true;
+        }
+        if (readDword(L"RaisingEnabled", v) && v <= 1) { raisingEnabled = v != 0; anyLoaded = true; }
         if (!readDword(L"CursorPackVersion", v) || v < 1) {
             cursorStyle = cat::CursorStyle::LegacyPack;
         }
@@ -2224,25 +2728,195 @@ struct App {
         writeDword(L"SleepDelay", static_cast<DWORD>(sleepDelay));
         writeDword(L"SleepCancelled", sleepCancelled ? 1u : 0u);
         writeDword(L"CatOpacity", static_cast<DWORD>(catOpacity));
+        writeDword(L"RaisingEnabled", raisingEnabled ? 1u : 0u);
+        auto writeQword = [&](const wchar_t* name, unsigned long long val) {
+            if (RegSetValueExW(key, name, 0, REG_QWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val)) != ERROR_SUCCESS)
+                ok = false;
+        };
+        writeQword(L"RaiseActiveMs", raiseActiveMs);
+        writeQword(L"RaiseLastWallMs", raiseLastWallMs);
+        writeQword(L"RaiseSpent", raiseSpent);
+        writeQword(L"RaiseTotalXp", raiseTotalXp);
+        writeDword(L"RaisePanelOpacity", static_cast<DWORD>(raisePanelOpacity));
         writeDword(L"LongPressTime", 0u); // retired in 1.1.12
         writeDword(L"CursorPackVersion", 1u);
         RegCloseKey(key);
         return ok;
     }
 
-    // Portable preferences.txt beside the exe always wins; HKCU\Software\CatCursor acts as a zero-file
+    // Raising progress is additionally kept in a per-user file outside every
+    // version folder. It survives unzipping a newer version into a new folder
+    // and is authoritative for progress on startup.
+    std::wstring raiseProgressStorePath() const {
+        wchar_t base[MAX_PATH * 4]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, static_cast<DWORD>(std::size(base)));
+        if (!n || n >= std::size(base)) n = GetEnvironmentVariableW(L"APPDATA", base, static_cast<DWORD>(std::size(base)));
+        std::wstring root;
+        if (n > 0 && n < std::size(base)) root.assign(base, n);
+        if (root.empty()) return {};
+        std::wstring dir = root + L"\\Shiroko-CatCursor";
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(dir), ec);
+        return dir + L"\\raising-progress.ini";
+    }
+
+    bool saveRaiseProgressStore(const std::wstring& explicitPath = L"") const {
+        std::wstring path = explicitPath.empty() ? raiseProgressStorePath() : explicitPath;
+        if (path.empty()) return false;
+        std::wstring tmp = path + L".tmp";
+        {
+            std::ofstream f(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
+            if (!f) return false;
+            f << "schema=1\n"
+              << "raising_enabled=" << (raisingEnabled ? 1 : 0) << "\n"
+              << "active_ms=" << raiseActiveMs << "\n"
+              << "last_wall_ms=" << raiseLastWallMs << "\n"
+              << "spent=" << raiseSpent << "\n"
+              << "total_xp=" << raiseTotalXp << "\n"
+              << "panel_opacity=" << raisePanelOpacity << "\n"
+              << "bonus_money=" << raiseBonusMoney << "\n"
+              << "feed_total=" << raiseFeedTotal << "\n"
+              << "achievement_mask=" << raiseAchievementMask << "\n"
+              << "daily_day=" << raiseDailyDay << "\n"
+              << "daily_mask=" << raiseDailyMask << "\n"
+              << "daily_active_ms=" << raiseDailyActiveMs << "\n"
+              << "daily_feed_count=" << raiseDailyFeedCount << "\n";
+            for (size_t i = 0; i < std::size(raiseFoodCounts); ++i)
+                f << "food_count_" << i << "=" << raiseFoodCounts[i] << "\n";
+            f.flush();
+            if (!f.good()) { f.close(); DeleteFileW(tmp.c_str()); return false; }
+        }
+        if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    bool loadRaiseProgressStore(const std::wstring& explicitPath = L"") {
+        std::wstring path = explicitPath.empty() ? raiseProgressStorePath() : explicitPath;
+        if (path.empty()) return false;
+        std::ifstream f(std::filesystem::path(path), std::ios::binary);
+        if (!f) return false;
+        auto parseU64 = [](const std::string& v, unsigned long long& out) {
+            if (v.empty() || v.size() > 20) return false;
+            for (char c : v) if (c < '0' || c > '9') return false;
+            out = std::strtoull(v.c_str(), nullptr, 10);
+            return true;
+        };
+        unsigned long long schema = 0, enabled = 0, active = 0, lastWall = 0, spent = 0, xp = 0, opacity = 80;
+        unsigned long long bonus = 0, feedTotal = 0, achMask = 0, dailyActive = 0, foodCounts[8]{};
+        unsigned dailyDay = 0, dailyMask = 0, dailyFed = 0;
+        bool haveSchema = false, haveEnabled = false, haveActive = false, haveLast = false;
+        bool haveSpent = false, haveXp = false;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = line.substr(0, eq), val = line.substr(eq + 1);
+            unsigned long long parsed = 0;
+            if (!parseU64(val, parsed)) continue;
+            if (key == "schema") { schema = parsed; haveSchema = true; }
+            else if (key == "raising_enabled" && parsed <= 1) { enabled = parsed; haveEnabled = true; }
+            else if (key == "active_ms") { active = parsed; haveActive = true; }
+            else if (key == "last_wall_ms") { lastWall = parsed; haveLast = true; }
+            else if (key == "spent") { spent = parsed; haveSpent = true; }
+            else if (key == "total_xp") { xp = parsed; haveXp = true; }
+            else if (key == "panel_opacity" && isRaisePanelOpacityOption(static_cast<int>(parsed))) opacity = parsed;
+            else if (key == "bonus_money") bonus = parsed;
+            else if (key == "feed_total") feedTotal = parsed;
+            else if (key == "achievement_mask") achMask = parsed;
+            else if (key == "daily_day") dailyDay = static_cast<unsigned>(parsed);
+            else if (key == "daily_mask") dailyMask = static_cast<unsigned>(parsed);
+            else if (key == "daily_active_ms") dailyActive = parsed;
+            else if (key == "daily_feed_count") dailyFed = static_cast<unsigned>(parsed);
+            else if (key.rfind("food_count_", 0) == 0) {
+                size_t index = static_cast<size_t>(std::strtoull(key.c_str() + 11, nullptr, 10));
+                if (index < std::size(foodCounts)) foodCounts[index] = parsed;
+            }
+        }
+        if (!haveSchema || schema != 1 || !haveEnabled || !haveActive || !haveLast || !haveSpent || !haveXp)
+            return false;
+        raisingEnabled = enabled != 0;
+        raiseActiveMs = active;
+        raiseLastWallMs = lastWall;
+        raiseSpent = spent;
+        raiseTotalXp = xp;
+        raisePanelOpacity = static_cast<int>(opacity);
+        raiseBonusMoney = bonus;
+        raiseFeedTotal = feedTotal;
+        std::copy(std::begin(foodCounts), std::end(foodCounts), std::begin(raiseFoodCounts));
+        raiseAchievementMask = achMask;
+        raiseDailyActiveMs = dailyActive;
+        raiseDailyMask = dailyMask;
+        raiseDailyFeedCount = dailyFed;
+        raiseDailyDay = dailyDay;
+        raiseSavedWallMs = 0;
+        return true;
+    }
+
+    // Portable preferences.txt beside the exe always wins; HKCU\\Software\\CatCursor acts as a zero-file
     // backup so read-only folders, Defender Controlled Folder Access, or running from a zip never loses settings.
     void loadPrefs() {
         longPressTime = false; // the long-press time-bubble feature was removed in 1.1.12
         if (!loadPrefsFromFile(prefsPath())) {
             loadPrefsFromRegistry();
         }
+        // First run after this durable store is introduced: export whatever
+        // progress the old local/registry settings already contained.
+        if (!loadRaiseProgressStore()) saveRaiseProgressStore();
+        loadCustomCatDesign();
+    }
+
+    std::wstring customCatStorePath() const {
+        std::wstring mainPath = raiseProgressStorePath();
+        if (mainPath.empty()) return {};
+        size_t slash = mainPath.find_last_of(L"\\/");
+        return mainPath.substr(0, slash + 1) + L"custom-cat.ini";
+    }
+    bool saveCustomCatDesign() const {
+        std::wstring path = customCatStorePath();
+        if (path.empty()) return false;
+        std::ofstream f(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f << "CATCOLOR2\n" << (customCatEnabled ? 1 : 0) << "\n" << customTemplate << "\n"
+          << std::hex << customFur << "\n" << customPattern << "\n" << customEye << "\n"
+          << customPupil << "\n" << std::dec << customPupilSize << "\n" << customPatternStyle << "\n";
+        f.flush();
+        return f.good();
+    }
+    bool loadCustomCatDesign() {
+        std::ifstream f(std::filesystem::path(customCatStorePath()), std::ios::binary);
+        if (!f) return false;
+        std::string header; int enabled = 0;
+        if (!std::getline(f, header) || (header != "CATCOLOR2" && header != "CATCOLOR1") || !(f >> enabled)) return false;
+        int tmpl = 0; uint32_t fur = 0, pattern = 0, eye = 0, pupil = 0;
+        int pupilSize = 55, style = 1;
+        if (!(f >> tmpl >> std::hex >> fur >> pattern >> eye)) return false;
+        if (header == "CATCOLOR2") {
+            if (!(f >> pupil >> std::dec >> pupilSize >> style)) return false;
+        }
+        if (tmpl < 0 || tmpl > 5) tmpl = 0;
+        if (pupilSize < 15 || pupilSize > 100) pupilSize = 55;
+        if (style < 0 || style > 3) style = 1;
+        customTemplate = tmpl;
+        customFur = 0xFF000000u | (fur & 0xFFFFFFu);
+        customPattern = 0xFF000000u | (pattern & 0xFFFFFFu);
+        customEye = header == "CATCOLOR1" ? 0xFFFFF3D6u : (0xFF000000u | (eye & 0xFFFFFFu));
+        customPupil = header == "CATCOLOR2" ? (0xFF000000u | (pupil & 0xFFFFFFu)) : 0xFF2B1608u;
+        customPupilSize = pupilSize;
+        customPatternStyle = style;
+        customCatEnabled = enabled != 0;
+        return true;
     }
 
     void savePrefs() const {
         if (selfTest) return;
         savePrefsToFile(prefsPath());
         savePrefsToRegistry();
+        saveRaiseProgressStore();
+        saveCustomCatDesign();
     }
 
     void applyCaptureVisibility() {
@@ -2390,12 +3064,17 @@ struct App {
     void showTrayMenu() {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
+        std::vector<HBITMAP> foodIcons;
         auto addChoice = [&](UINT id, const wchar_t* label, bool checked) {
             AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
         };
         auto addChoiceTo = [](HMENU target, UINT id, const wchar_t* label, bool checked) {
             AppendMenuW(target, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
         };
+        HMENU lookMenu = CreatePopupMenu();        // 猫咪工坊：毛色、体型、透明度
+        HMENU companionMenu = CreatePopupMenu();   // 日常陪伴：距离、睡眠、毛线球等
+        HMENU performanceMenu = CreatePopupMenu(); // 指针与性能
+        HMENU systemMenu = CreatePopupMenu();      // 托盘与系统
         HMENU coatMenu = CreatePopupMenu();
         if (coatMenu) {
             addChoiceTo(coatMenu, IDM_COAT_BLACK,  L"黑猫", coat == cat::CatCoat::Black);
@@ -2408,12 +3087,19 @@ struct App {
             addChoiceTo(coatMenu, IDM_COAT_WOLF, L"小蓝咪", coat == cat::CatCoat::Wolf);
             addChoiceTo(coatMenu, IDM_COAT_LUOXIAOHEI, L"罗小黑", coat == cat::CatCoat::LuoXiaohei);
             addChoiceTo(coatMenu, IDM_COAT_COW, L"奶牛猫", coat == cat::CatCoat::Cow);
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(coatMenu), L"小猫种类");
+            AppendMenuW(lookMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(coatMenu), L"小猫种类");
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        addChoice(IDM_SIZE_SMALL,  L"小", sizeVal == 55);
-        addChoice(IDM_SIZE_MEDIUM, L"中", sizeVal == 78);
-        addChoice(IDM_SIZE_LARGE,  L"大", sizeVal == 116);
+        if (lookMenu) {
+            AppendMenuW(lookMenu, MF_STRING, IDM_CREATIVE_WORKSHOP, customCatEnabled ? L"打开创意工坊（自定义配色使用中）…" : L"打开创意工坊…");
+            AppendMenuW(lookMenu, MF_SEPARATOR, 0, nullptr);
+        }
+        HMENU sizeMenu = CreatePopupMenu();
+        if (sizeMenu) {
+            addChoiceTo(sizeMenu, IDM_SIZE_SMALL,  L"小", sizeVal == 55);
+            addChoiceTo(sizeMenu, IDM_SIZE_MEDIUM, L"中", sizeVal == 78);
+            addChoiceTo(sizeMenu, IDM_SIZE_LARGE,  L"大", sizeVal == 116);
+            AppendMenuW(lookMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(sizeMenu), L"体型大小");
+        }
         HMENU opacityMenu = CreatePopupMenu();
         if (opacityMenu) {
             for (size_t i = 0; i < std::size(kCatOpacityValues); ++i) {
@@ -2422,7 +3108,148 @@ struct App {
                 addChoiceTo(opacityMenu, IDM_CAT_OPACITY_BASE + static_cast<UINT>(i),
                             label.c_str(), catOpacity == value);
             }
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacityMenu), L"小猫透明度");
+            AppendMenuW(lookMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacityMenu), L"小猫透明度");
+        }
+        if (raisingEnabled) updateRaiseClock();
+        HMENU raiseMenu = CreatePopupMenu();
+        if (raiseMenu) {
+            addChoiceTo(raiseMenu, IDM_RAISE_TOGGLE, L"开启养成模式", raisingEnabled);
+            AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0, L"桌面长按左键打开养成面板");
+            if (raisingEnabled) {
+                AppendMenuW(raiseMenu, MF_SEPARATOR, 0, nullptr);
+                unsigned long long totalSec = raiseActiveMs / 1000ULL;
+                unsigned long long hh = totalSec / 3600ULL;
+                unsigned long long mm = (totalSec / 60ULL) % 60ULL;
+                unsigned long long ss = totalSec % 60ULL;
+                wchar_t timeLabel[96]{};
+                swprintf_s(timeLabel, L"养成总时间：%llu:%02llu:%02llu", hh, mm, ss);
+                AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0, timeLabel);
+                std::wstring moneyLabel = L"金钱：" + std::to_wstring(raiseBalance()) + L" 元";
+                AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0, moneyLabel.c_str());
+                RaiseProgress prog = raiseProgressFor(raiseTotalXp);
+                std::wstring progressLabel = L"好感度：" + std::to_wstring(prog.level) + L" 级  (" +
+                    std::to_wstring(prog.exp) + L"/" + std::to_wstring(prog.need) + L")";
+                AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0, progressLabel.c_str());
+                AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0,
+                            (std::wstring(L"当前称号：") + raiseTitleFor(prog.level)).c_str());
+
+                ensureRaiseDay();
+                HMENU dailyMenu = CreatePopupMenu();
+                if (dailyMenu) {
+                    for (size_t i = 0; i < std::size(kRaiseDailyTasks); ++i) {
+                        const auto& task = kRaiseDailyTasks[i];
+                        bool done = raiseDailyTaskDone(i);
+                        bool claimed = (raiseDailyMask & (1u << i)) != 0;
+                        unsigned long long value = task.kind == 0 ? raiseDailyFeedCount : raiseDailyActiveMs / 60000ULL;
+                        std::wstring label = task.name;
+                        UINT flags = MF_STRING;
+                        if (claimed) {
+                            flags |= MF_DISABLED | MF_CHECKED;
+                            label += L"（已领取）";
+                        } else if (done) {
+                            label = L"领取：" + label + L"（+" + std::to_wstring(task.reward) + L" 元）";
+                        } else {
+                            flags |= MF_DISABLED;
+                            unsigned long long target = task.kind == 0 ? task.target : task.target / 60000ULL;
+                            label += L"（进度 " + std::to_wstring(std::min(value, target)) + L"/" + std::to_wstring(target) + L"）";
+                        }
+                        AppendMenuW(dailyMenu, flags, IDM_RAISE_DAILY_BASE + static_cast<UINT>(i), label.c_str());
+                    }
+                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(dailyMenu), L"今日小目标");
+                }
+
+                HMENU achievementMenu = CreatePopupMenu();
+                if (achievementMenu) {
+                    AppendMenuW(achievementMenu, MF_STRING | MF_DISABLED, 0,
+                                (std::wstring(L"当前称号：") + raiseTitleFor(prog.level)).c_str());
+                    AppendMenuW(achievementMenu, MF_SEPARATOR, 0, nullptr);
+                    for (size_t i = 0; i < std::size(kRaiseAchievements); ++i) {
+                        const auto& ach = kRaiseAchievements[i];
+                        unsigned long long value = raiseAchievementValue(ach.kind);
+                        bool done = value >= ach.target;
+                        bool claimed = (raiseAchievementMask & (1ULL << i)) != 0;
+                        std::wstring label = ach.name;
+                        UINT flags = MF_STRING;
+                        if (claimed) {
+                            flags |= MF_DISABLED | MF_CHECKED;
+                            label += L"（已领取）";
+                        } else if (done) {
+                            label = L"领取：" + label + L"（+" + std::to_wstring(ach.reward) + L" 元）";
+                        } else {
+                            flags |= MF_DISABLED;
+                            std::wstring progress;
+                            if (ach.kind == 0) progress = std::to_wstring(value) + L"/" + std::to_wstring(ach.target) + L" 次";
+                            else if (ach.kind == 1) progress = std::to_wstring(value / 60000ULL) + L"/" + std::to_wstring(ach.target / 60000ULL) + L" 分钟";
+                            else progress = L"Lv." + std::to_wstring(value) + L"/" + std::to_wstring(ach.target);
+                            label += L"（" + progress + L"）";
+                        }
+                        AppendMenuW(achievementMenu, flags, IDM_RAISE_ACHIEVEMENT_BASE + static_cast<UINT>(i), label.c_str());
+                        HBITMAP badge = makeRaiseAchievementIconBitmap(static_cast<int>(i));
+                        if (badge) {
+                            MENUITEMINFOW mii{}; mii.cbSize = sizeof(mii); mii.fMask = MIIM_BITMAP; mii.hbmpItem = badge;
+                            SetMenuItemInfoW(achievementMenu, IDM_RAISE_ACHIEVEMENT_BASE + static_cast<UINT>(i), FALSE, &mii);
+                            foodIcons.push_back(badge);
+                        }
+                    }
+                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(achievementMenu), L"成就与称号");
+                }
+
+                HMENU codexMenu = CreatePopupMenu();
+                if (codexMenu) {
+                    for (size_t i = 0; i < std::size(kRaiseFoods); ++i) {
+                        std::wstring label = std::wstring(kRaiseFoods[i].name) + L"  ×" + std::to_wstring(raiseFoodCounts[i]);
+                        if (raiseFoodCounts[i] == 0) label += L"（还没尝过）";
+                        AppendMenuW(codexMenu, MF_STRING | MF_DISABLED, 0, label.c_str());
+                        HBITMAP icon = makeRaiseFoodIconBitmap(static_cast<int>(i));
+                        if (icon) {
+                            // Codex entries are disabled, so identify them by their
+                            // build order when attaching the pixel plate.
+                            UINT pos = GetMenuItemCount(codexMenu) - 1;
+                            MENUITEMINFOW mii{}; mii.cbSize = sizeof(mii); mii.fMask = MIIM_BITMAP; mii.hbmpItem = icon;
+                            SetMenuItemInfoW(codexMenu, pos, TRUE, &mii);
+                            foodIcons.push_back(icon);
+                        }
+                    }
+                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(codexMenu), L"投喂图鉴");
+                }
+
+                HMENU feedMenu = CreatePopupMenu();
+                if (feedMenu) {
+                    unsigned long long balance = raiseBalance();
+                    for (size_t i = 0; i < std::size(kRaiseFoods); ++i) {
+                        const RaiseFood& food = kRaiseFoods[i];
+                        std::wstring label = std::wstring(food.name) + L"  " + std::to_wstring(food.price) +
+                            L" 元  +" + std::to_wstring(food.exp) + L" 好感经验";
+                        UINT flags = MF_STRING | ((balance >= food.price) ? 0u : MF_GRAYED);
+                        UINT itemId = IDM_RAISE_FEED_BASE + static_cast<UINT>(i);
+                        AppendMenuW(feedMenu, flags, itemId, label.c_str());
+                        HBITMAP icon = makeRaiseFoodIconBitmap(static_cast<int>(i));
+                        if (icon) {
+                            MENUITEMINFOW mii{};
+                            mii.cbSize = sizeof(mii);
+                            mii.fMask = MIIM_BITMAP;
+                            mii.hbmpItem = icon;
+                            SetMenuItemInfoW(feedMenu, itemId, FALSE, &mii);
+                            foodIcons.push_back(icon);
+                        }
+                    }
+                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(feedMenu), L"喂养小猫");
+                }
+                HMENU panelOpacityMenu = CreatePopupMenu();
+                if (panelOpacityMenu) {
+                    for (size_t i = 0; i < std::size(kRaisePanelOpacityValues); ++i) {
+                        int value = kRaisePanelOpacityValues[i];
+                        std::wstring label = std::to_wstring(value) + L"%";
+                        addChoiceTo(panelOpacityMenu, IDM_RAISE_PANEL_OPACITY_BASE + static_cast<UINT>(i),
+                                    label.c_str(), raisePanelOpacity == value);
+                    }
+                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(panelOpacityMenu), L"面板不透明度");
+                }
+                AppendMenuW(raiseMenu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(raiseMenu, MF_STRING, IDM_RAISE_BACKUP, L"备份养成进度");
+                AppendMenuW(raiseMenu, MF_STRING, IDM_RAISE_RESTORE, L"恢复上次备份");
+            }
+            // 养成模式 is appended to the top-level menu after all categories are built.
         }
         HMENU distanceMenu = CreatePopupMenu();
         if (distanceMenu) {
@@ -2433,10 +3260,9 @@ struct App {
                 addChoiceTo(distanceMenu, IDM_CAT_DISTANCE_BASE + static_cast<UINT>(i),
                             label.c_str(), cursorDistance == value);
             }
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(distanceMenu), L"小猫距离光标");
+            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(distanceMenu), L"小猫距离光标");
         }
-        AppendMenuW(menu, MF_STRING | (sleepCancelled ? MF_CHECKED : MF_UNCHECKED),
-                    IDM_SLEEP_CANCELLED, L"取消小猫睡觉");
+        addChoiceTo(companionMenu, IDM_SLEEP_CANCELLED, L"取消小猫睡觉", sleepCancelled);
         HMENU sleepDelayMenu = CreatePopupMenu();
         if (sleepDelayMenu) {
             for (size_t i = 0; i < std::size(kSleepDelayValues); ++i) {
@@ -2446,12 +3272,11 @@ struct App {
                 addChoiceTo(sleepDelayMenu, IDM_SLEEP_DELAY_BASE + static_cast<UINT>(i),
                             label.c_str(), sleepDelay == value);
             }
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sleepDelayMenu), L"小猫睡觉时间");
+            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(sleepDelayMenu), L"小猫睡觉时间");
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        addChoice(IDM_PIN_CAT, L"固定小猫", pinned);
-        addChoice(IDM_HIDE_CAT, L"隐藏小猫", hideCat);
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(companionMenu, MF_SEPARATOR, 0, nullptr);
+        addChoiceTo(companionMenu, IDM_PIN_CAT, L"固定小猫", pinned);
+        addChoiceTo(companionMenu, IDM_HIDE_CAT, L"隐藏小猫", hideCat);
         HMENU curMenu = CreatePopupMenu();
         if (curMenu) {
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::LegacyPack      ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_LEGACY,        L"原来的红点指针 (1.5.4.4)");
@@ -2459,23 +3284,22 @@ struct App {
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWandStatic ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP_STATIC, L"绿色逗猫棒 (静态省资源)");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::LaserDot         ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_LASER_DOT,     L"小红点激光笔");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::SystemNative     ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_NATIVE,        L"保留系统指针");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(curMenu), L"指针样式");
+            AppendMenuW(performanceMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(curMenu), L"指针样式");
         }
         HMENU yarnMenu = CreatePopupMenu();
         if (yarnMenu) {
             AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::HideOnFileDrag ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_HIDE_FILE, L"拖动文件时隐藏 (推荐)");
             AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Always         ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_ALWAYS,    L"始终显示");
             AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Disabled       ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_OFF,       L"关闭毛线球 (仅伸爪推动)");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(yarnMenu), L"拖动毛线球");
+            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(yarnMenu), L"拖动毛线球");
         }
         HMENU fpsMenu = CreatePopupMenu();
         if (fpsMenu) {
             AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 0  ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_AUTO, L"自动高刷 (推荐)");
             AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 60 ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_60,   L"60 FPS (低占用)");
             AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 30 ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_30,   L"30 FPS (极省电)");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fpsMenu), L"帧率上限");
+            AppendMenuW(performanceMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(fpsMenu), L"帧率上限");
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         HMENU taskbarTextMenu = CreatePopupMenu();
         if (taskbarTextMenu) {
             auto addTextChoice = [&](UINT id, const wchar_t* label, bool checked) {
@@ -2517,24 +3341,33 @@ struct App {
             AppendMenuW(taskbarTextMenu, MF_SEPARATOR, 0, nullptr);
             addTextChoice(IDM_TASKBAR_TEXT_LOCKED, L"固定文字位置", taskbarText.locked());
             AppendMenuW(taskbarTextMenu, MF_STRING, IDM_TASKBAR_TEXT_RESET_POS, L"恢复默认位置");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(taskbarTextMenu), L"任务栏文字设置");
+            AppendMenuW(systemMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(taskbarTextMenu), L"任务栏文字设置");
         }
+        AppendMenuW(performanceMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(performanceMenu, MF_STRING | (autoPauseFullscreen ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_FS, L"全屏/游戏自动静默");
+        AppendMenuW(performanceMenu, MF_STRING | (hideFromCapture ? MF_CHECKED : MF_UNCHECKED), IDM_HIDE_CAPTURE, L"截图/录屏时隐藏");
+        AppendMenuW(companionMenu, MF_STRING | (musicNodEnabled ? MF_CHECKED : MF_UNCHECKED), IDM_MUSIC_NOD, L"跟着音乐点头（仅音乐软件）");
+        AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(systemMenu, MF_STRING | (isAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, L"开机自启动");
+        AppendMenuW(systemMenu, MF_STRING, IDM_TRAY_SETTINGS, L"托盘图标设置…");
+        AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(systemMenu, MF_STRING, IDM_TOGGLE, userPaused ? L"恢复猫猫光标" : L"暂停并恢复系统指针");
+
+        // Five tidy top-level groups instead of exposing every setting at once.
+        if (raiseMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(raiseMenu), L"养成模式");
+        if (lookMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(lookMenu), L"猫咪工坊");
+        if (companionMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(companionMenu), L"日常陪伴");
+        if (performanceMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(performanceMenu), L"指针与性能");
+        if (systemMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(systemMenu), L"托盘与系统");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | (autoPauseFullscreen ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_FS, L"全屏/游戏自动静默");
-        AppendMenuW(menu, MF_STRING | (hideFromCapture ? MF_CHECKED : MF_UNCHECKED), IDM_HIDE_CAPTURE, L"截图/录屏时隐藏");
-        AppendMenuW(menu, MF_STRING | (musicNodEnabled ? MF_CHECKED : MF_UNCHECKED), IDM_MUSIC_NOD, L"跟着音乐点头（仅音乐软件）");
-        AppendMenuW(menu, MF_STRING | (isAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, L"开机自启动");
-        AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, L"托盘图标设置…");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_TOGGLE, userPaused ? L"恢复猫猫光标" : L"暂停并恢复系统指针");
         AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
         POINT pt{};
         GetCursorPos(&pt);
-        SetForegroundWindow(msgHwnd);
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, msgHwnd, nullptr);
-        PostMessageW(msgHwnd, WM_NULL, 0, 0);
+        UINT chosen = runGlassTrayPanel(this, menu);
         DestroyMenu(menu);
+        for (HBITMAP bmp : foodIcons) DeleteObject(bmp);
+        if (chosen) PostMessageW(msgHwnd, WM_COMMAND, MAKEWPARAM(chosen, 0), 0);
     }
 
     void updateSpriteSizes() {
@@ -2596,6 +3429,293 @@ struct App {
     // and must never receive this offset.
     double cursorTargetY(double dipY) const {
         return dipY + ((!pinned && cursorDistance > 0) ? static_cast<double>(cursorDistance) : 0.0);
+    }
+
+    static unsigned long long raiseWallNowMs() {
+        FILETIME ft{};
+        GetSystemTimePreciseAsFileTime(&ft);
+        ULARGE_INTEGER u{};
+        u.LowPart = ft.dwLowDateTime;
+        u.HighPart = ft.dwHighDateTime;
+        return static_cast<unsigned long long>(u.QuadPart / 10000ULL);
+    }
+
+    static unsigned raiseLocalDayKey() {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        return static_cast<unsigned>(st.wYear) * 10000u + static_cast<unsigned>(st.wMonth) * 100u + st.wDay;
+    }
+
+    void ensureRaiseDay() {
+        unsigned today = raiseLocalDayKey();
+        if (raiseDailyDay != today) {
+            raiseDailyDay = today;
+            raiseDailyMask = 0;
+            raiseDailyFeedCount = 0;
+            raiseDailyActiveMs = 0;
+        }
+    }
+
+    // Accrues real system-wall time only while "养成模式" is enabled. The end
+    // of a session is anchored to the last saved wall timestamp, so closing and
+    // reopening the app does not stop time that was left running.
+    void updateRaiseClock(bool forceSave = false) {
+        if (!raisingEnabled) return;
+        ensureRaiseDay();
+        unsigned long long now = raiseWallNowMs();
+        if (raiseLastWallMs == 0) {
+            raiseLastWallMs = now;
+            raiseSavedWallMs = now;
+        } else if (now > raiseLastWallMs) {
+            unsigned long long delta = now - raiseLastWallMs;
+            raiseActiveMs += delta;
+            raiseDailyActiveMs += delta;
+            raiseLastWallMs = now;
+        } else if (now < raiseLastWallMs) {
+            raiseLastWallMs = now; // tolerate a backward system clock adjustment
+        }
+        if (forceSave || raiseSavedWallMs == 0 || now - raiseSavedWallMs >= 60000ULL) {
+            raiseSavedWallMs = now;
+            savePrefs();
+        }
+    }
+
+    unsigned long long raiseEarnedMoney() const { return raiseActiveMs / 60000ULL; }
+    unsigned long long raiseBalance() const {
+        unsigned long long earned = raiseEarnedMoney();
+        unsigned long long total = earned + raiseBonusMoney;
+        return total > raiseSpent ? total - raiseSpent : 0ULL;
+    }
+
+    unsigned long long raiseAchievementValue(int kind) const {
+        if (kind == 0) return raiseFeedTotal;
+        if (kind == 1) return raiseActiveMs;
+        return static_cast<unsigned long long>(raiseProgressFor(raiseTotalXp).level);
+    }
+    bool raiseDailyTaskDone(size_t i) const {
+        if (i >= std::size(kRaiseDailyTasks)) return false;
+        const auto& d = kRaiseDailyTasks[i];
+        unsigned long long value = d.kind == 0 ? raiseDailyFeedCount : raiseDailyActiveMs;
+        return value >= d.target;
+    }
+    void claimRaiseAchievement(size_t i) {
+        if (i >= std::size(kRaiseAchievements) || (raiseAchievementMask & (1ULL << i))) return;
+        const auto& a = kRaiseAchievements[i];
+        if (raiseAchievementValue(a.kind) < a.target) return;
+        raiseAchievementMask |= (1ULL << i);
+        raiseBonusMoney += a.reward;
+        savePrefs();
+    }
+    void claimRaiseDailyTask(size_t i) {
+        ensureRaiseDay();
+        if (!raiseDailyTaskDone(i) || (raiseDailyMask & (1u << i))) return;
+        raiseDailyMask |= (1u << i);
+        raiseBonusMoney += kRaiseDailyTasks[i].reward;
+        savePrefs();
+    }
+
+    void setRaisePanelOpacity(int value) {
+        if (!isRaisePanelOpacityOption(value) || value == raisePanelOpacity) return;
+        raisePanelOpacity = value;
+        if (raisingPanelShown.load(std::memory_order_acquire)) hideTimeBubble();
+        savePrefs();
+    }
+
+    std::wstring raiseBackupPath() const {
+        std::wstring mainPath = raiseProgressStorePath();
+        if (mainPath.empty()) return {};
+        size_t slash = mainPath.find_last_of(L"\\/");
+        return mainPath.substr(0, slash + 1) + L"raising-progress.backup.ini";
+    }
+    void backupRaiseProgress() {
+        if (raisingEnabled) updateRaiseClock(false);
+        bool ok = saveRaiseProgressStore(raiseBackupPath());
+        MessageBoxW(msgHwnd, ok ? L"养成进度已备份，可随时用「恢复上次备份」找回。"
+                                : L"备份失败：无法写入存档目录。",
+                    ok ? L"养成进度备份" : L"备份失败", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+    }
+    void restoreRaiseProgress() {
+        if (!loadRaiseProgressStore(raiseBackupPath())) {
+            MessageBoxW(msgHwnd, L"没有找到可用的养成进度备份。", L"恢复备份", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        // Do not count the downtime between backup and restore as newly played time.
+        if (raisingEnabled) raiseLastWallMs = raiseWallNowMs();
+        else raiseLastWallMs = 0;
+        raiseSavedWallMs = 0;
+        hideTimeBubble();
+        savePrefs();
+        MessageBoxW(msgHwnd, L"已恢复上次备份的养成进度。", L"恢复备份", MB_OK | MB_ICONINFORMATION);
+    }
+
+    void toggleRaisingMode(double now) {
+        if (raisingEnabled) {
+            updateRaiseClock(false);
+            raisingEnabled = false;
+            raiseLastWallMs = 0;
+            raiseSavedWallMs = 0;
+            raiseHoldArmed = false;
+            hideTimeBubble();
+        } else {
+            raisingEnabled = true;
+            raiseLastWallMs = raiseWallNowMs();
+            raiseSavedWallMs = raiseLastWallMs;
+            hideTimeBubble();
+        }
+        savePrefs();
+        (void)now;
+    }
+
+    void feedRaisingCat(size_t foodIndex) {
+        if (!raisingEnabled || foodIndex >= std::size(kRaiseFoods)) return;
+        updateRaiseClock(false);
+        const RaiseFood& food = kRaiseFoods[foodIndex];
+        if (raiseBalance() < food.price) return;
+        RaiseProgress before = raiseProgressFor(raiseTotalXp);
+        if (before.level >= kRaiseMaxLevel) return;
+        ensureRaiseDay();
+        raiseSpent += food.price;
+        raiseTotalXp += food.exp;
+        ++raiseFeedTotal;
+        ++raiseFoodCounts[foodIndex];
+        ++raiseDailyFeedCount;
+        double toastNow = nowMs();
+        raiseToastText = std::wstring(food.name) + L"  +" + std::to_wstring(food.exp) + L" 经验  -" +
+                         std::to_wstring(food.price) + L" 元";
+        raiseToastStartMs = toastNow;
+        raiseToastUntilMs = toastNow + 950.0;
+        savePrefs();
+        if (raisingPanelShown) {
+            RaiseProgress after = raiseProgressFor(raiseTotalXp);
+            drawRaisePanel(after, true, raisePanelFadeAlpha);
+        }
+    }
+
+    // Global desktop gesture: hold the LEFT button still for the long-press
+    // threshold. Once opened the panel is persistent and fixed in place.
+    // A fresh left click anywhere dismisses it. `forcedButtons` is test-only.
+    void updateRaisePanelGesture(double now, int forcedButtons = -1) {
+        unsigned observed = observedMouseButtons.load(std::memory_order_acquire);
+        // The hook supplies held-button state even when this process is not the
+        // foreground app; GetAsyncKeyState is a fallback for unusual input stacks.
+        bool liveLeft = (observed & 1u) != 0 || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        bool leftDown = forcedButtons >= 0 ? (forcedButtons & 1) != 0 : liveLeft;
+        if (!raisingEnabled) {
+            raiseHoldArmed = false;
+            if (raisingPanelShown.load(std::memory_order_acquire)) hideTimeBubble();
+            return;
+        }
+        if (raisingPanelShown.load(std::memory_order_acquire)) {
+            raiseHoldArmed = false;
+            bool hookClick = raisePanelDismissRequested.exchange(false, std::memory_order_acq_rel);
+            bool dismiss = false;
+            if (hookClick) {
+                long cx = raisePanelClickX.exchange(-1, std::memory_order_relaxed);
+                long cy = raisePanelClickY.exchange(-1, std::memory_order_relaxed);
+                POINT clickPt{static_cast<LONG>(cx), static_cast<LONG>(cy)};
+                int foodHit = -1;
+                if (raiseFeedLayoutValid)
+                    for (int i = 0; i < 8; ++i) if (PtInRect(&raiseFeedRects[i], clickPt)) { foodHit = i; break; }
+                if (foodHit >= 0) {
+                    updateRaiseClock(false);
+                    const RaiseFood& food = kRaiseFoods[foodHit];
+                    if (raiseBalance() < food.price) {
+                        double tn = nowMs();
+                        raiseToastText = L"金币不足 · 陪小猫再攒一会儿";
+                        raiseToastStartMs = tn; raiseToastUntilMs = tn + 950.0;
+                        showRaisePanel(now, true, raisePanelFadeAlpha);
+                    } else {
+                        feedRaisingCat(static_cast<size_t>(foodHit));
+                    }
+                } else {
+                    dismiss = true;
+                }
+            }
+            // Polling fallback: ignore the left button still held from the opening
+            // long press; the first fresh left press after it was released dismisses.
+            if (!leftDown) raisePanelDismissArmed = true;
+            else if (!hookClick && raisePanelDismissArmed && !raisePanelPrevLeft) dismiss = true;
+            raisePanelPrevLeft = leftDown;
+            if (dismiss) {
+                hideTimeBubble();
+                return;
+            }
+            if (raisePanelFading) {
+                // Global fade-in (whole glass, icons and text together).
+                double ft = std::clamp((now - raisePanelFadeStartMs) / 240.0, 0.0, 1.0);
+                int alpha = ft >= 1.0 ? 255 : static_cast<int>(std::lround((1.0 - std::pow(1.0 - ft, 3.0)) * 255.0));
+                if (alpha != raisePanelFadeAlpha) {
+                    raisePanelFadeAlpha = alpha;
+                    timeTipWin.present(raisePanelX, raisePanelY, static_cast<uint8_t>(alpha));
+                }
+                if (ft >= 1.0) raisePanelFading = false;
+            }
+            if (now >= raisePanelRefreshMs) {
+                updateRaiseClock(false);
+                unsigned long long shownSec = raiseActiveMs / 1000ULL;
+                unsigned long long shownBalance = raiseBalance();
+                bool toastAnim = now < raiseToastUntilMs + 100.0;
+                if (toastAnim || shownSec != raisePanelLastSecond || shownBalance != raisePanelLastBalance ||
+                    raiseTotalXp != raisePanelLastXp) {
+                    if (showRaisePanel(now, true, raisePanelFadeAlpha)) {
+                        raisePanelLastSecond = shownSec;
+                        raisePanelLastBalance = shownBalance;
+                        raisePanelLastXp = raiseTotalXp;
+                    }
+                }
+                raisePanelRefreshMs = now + (toastAnim ? std::max(1.0, 1000.0 / std::clamp(monHz, 30, 360)) : 200.0);
+            }
+            return;
+        }
+
+        if (!leftDown) {
+            raiseHoldArmed = false;
+            return;
+        }
+        if (!raiseHoldArmed) {
+            raiseHoldArmed = true;
+            raiseHoldStartMs = now;
+            if (forcedButtons < 0) GetCursorPos(&raiseHoldOrigin);
+        }
+        if (forcedButtons < 0) {
+            // A drag is not a long press: restart the hold timer after moving
+            // beyond the small jitter radius from where the press began.
+            POINT cur{};
+            if (GetCursorPos(&cur)) {
+                long long dx = static_cast<long long>(cur.x) - raiseHoldOrigin.x;
+                long long dy = static_cast<long long>(cur.y) - raiseHoldOrigin.y;
+                if (dx * dx + dy * dy > 100) {
+                    raiseHoldOrigin = cur;
+                    raiseHoldStartMs = now;
+                }
+            }
+        }
+        if (now - raiseHoldStartMs < kLongPressMs) return;
+        // Opening cancel-safe: stop any hover, paw press, yarn drag, pin drag or
+        // resize transition that the opening left-button hold may have started.
+        timePressCandidate = false;
+        hasOrigin = false;
+        dragOriginIsFileArea = false;
+        dragOriginIsResizeBorder = false;
+        suppressYarnThisDrag = false;
+        pinWaitRelease = false;
+        pinDragging = false;
+        if (resizeDragging && ctrl) ctrl->setResizeTug(false);
+        cancelYarnImmediately();
+        mouseRing.clear();
+        raiseHoldArmed = false;
+        raisePanelDismissRequested.store(false, std::memory_order_release);
+        raisePanelFadeStartMs = now;
+        raisePanelFadeAlpha = 0;
+        raisePanelFading = true;
+        if (showRaisePanel(now, false, 0)) {
+            raisePanelDismissArmed = false;
+            raisePanelPrevLeft = leftDown; // still physically held from the opening long press
+            raisePanelRefreshMs = now + 200.0;
+            raisePanelLastSecond = raiseActiveMs / 1000ULL;
+            raisePanelLastBalance = raiseBalance();
+            raisePanelLastXp = raiseTotalXp;
+        }
     }
 
     void controllerPointerMove(double dipX, double dipY, double now) {
@@ -2737,6 +3857,10 @@ struct App {
 
     void handleMouseEvents(double now) {
         if (hideCat) {
+            mouseRing.clear();
+            return;
+        }
+        if (raisingPanelShown.load(std::memory_order_acquire)) {
             mouseRing.clear();
             return;
         }
@@ -2923,6 +4047,22 @@ struct App {
 
     void hideTimeBubble() {
         if (timeTipWin.hwnd()) timeTipWin.hide(false);
+        raisingPanelShown.store(false, std::memory_order_release);
+        raisePanelDismissArmed = false;
+        raisePanelDismissRequested.store(false, std::memory_order_release);
+        raisePanelRefreshMs = 0.0;
+        raisePanelFading = false;
+        raisePanelFadeAlpha = 255;
+        raisePanelFadeStartMs = 0.0;
+        raisePanelBase.clear();
+        raisePanelBaseW = raisePanelBaseH = 0;
+        raisePanelLastSecond = raisePanelLastBalance = raisePanelLastXp = ~0ULL;
+        raiseFeedLayoutValid = false;
+        raisePanelClickX.store(-1, std::memory_order_relaxed);
+        raisePanelClickY.store(-1, std::memory_order_relaxed);
+        raiseToastUntilMs = 0.0;
+        raiseToastStartMs = 0.0;
+        raiseToastText.clear();
         timeBubbleHeld = false;
         timeBubbleHideAt = 0.0;
         timeBubbleText_.clear();
@@ -3122,7 +4262,310 @@ struct App {
         return ok;
     }
 
+    // Compact frosted-glass desktop dashboard. Its first paint captures the
+    // backdrop at a fixed spot; later seconds copy a cached background and only
+    // repaint the text, so it never follows the pointer and never hide/show flickers.
+    bool drawRaisePanel(const RaiseProgress& prog, bool reuseBase, int layerAlpha = 255) {
+        if (!timeTipWin.hwnd() || !catWin.visible()) return false;
+        const double s = std::max(0.5, dpiScale);
+        int W = std::max(260, static_cast<int>(std::lround(324.0 * s)));
+        int H = std::max(150, static_cast<int>(std::lround(188.0 * s)));
+        int x = 0, y = 0;
+        uint32_t* dst = nullptr;
+        bool lightGlass = false;
+        if (reuseBase) {
+            if (raisePanelBase.empty() || raisePanelBaseW != W || raisePanelBaseH != H) return false;
+            x = raisePanelX; y = raisePanelY; lightGlass = raisePanelLightGlass;
+            timeTipWin.ensureSize(W, H);
+            dst = timeTipWin.bits();
+            if (!dst || timeTipWin.width() != W || timeTipWin.height() != H) return false;
+            std::memcpy(dst, raisePanelBase.data(), raisePanelBase.size() * sizeof(uint32_t));
+        } else {
+            POINT anchor{};
+            if (!GetCursorPos(&anchor)) return false;
+            int gap = std::max(4, static_cast<int>(std::lround(20.0 * s)));
+            x = anchor.x - W / 2;
+            y = anchor.y - H - gap;
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            HMONITOR mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+            if (mon && GetMonitorInfoW(mon, &mi)) {
+                int minLeft = static_cast<int>(mi.rcMonitor.left) + 2;
+                int maxLeft = static_cast<int>(mi.rcMonitor.right) - 2 - W;
+                x = std::clamp(x, minLeft, std::max(minLeft, maxLeft));
+                int topMin = static_cast<int>(mi.rcMonitor.top) + 2;
+                int topMax = static_cast<int>(mi.rcMonitor.bottom) - 2 - H;
+                if (y < topMin) y = anchor.y + gap;
+                if (y + H > static_cast<int>(mi.rcMonitor.bottom) - 2) y = topMax;
+                y = std::clamp(y, topMin, std::max(topMin, topMax));
+            }
+
+            timeTipWin.hide(false);
+            std::vector<uint32_t> blurred = captureBlurredBackdrop(
+                x, y, W, H, std::max(4, static_cast<int>(std::lround(13.0 * s))));
+            if (blurred.empty()) blurred.assign(static_cast<size_t>(W) * H, 0x00808080u);
+            double lumSum = 0.0;
+            for (uint32_t px : blurred) lumSum += 0.2126 * (px >> 16 & 0xFF) + 0.7152 * (px >> 8 & 0xFF) + 0.0722 * (px & 0xFF);
+            lightGlass = (lumSum / std::max<size_t>(1, blurred.size())) > 142.0;
+
+            timeTipWin.ensureSize(W, H);
+            dst = timeTipWin.bits();
+            if (!dst || timeTipWin.width() != W || timeTipWin.height() != H) return false;
+            const double tintR = lightGlass ? 246.0 : 26.0;
+            const double tintG = lightGlass ? 249.0 : 30.0;
+            const double tintB = lightGlass ? 253.0 : 40.0;
+            const int textR = lightGlass ? 32 : 248;
+            const int textG = lightGlass ? 34 : 249;
+            const int textB = lightGlass ? 44 : 252;
+            const double opacityFactor = std::clamp(raisePanelOpacity, 20, 100) / 80.0;
+            const double glassAlpha = std::min(255.0, (lightGlass ? 216.0 : 208.0) * opacityFactor);
+            const double radius = std::min(H * 0.5 - 0.5, 18.0 * s);
+            const double borderW = std::max(1.0, 1.1 * s);
+            for (int yy = 0; yy < H; ++yy) {
+                for (int xx = 0; xx < W; ++xx) {
+                    const double px = xx + 0.5, py = yy + 0.5;
+                    const double qx = std::fabs(px - W * 0.5) - (W * 0.5 - radius);
+                    const double qy = std::fabs(py - H * 0.5) - (H * 0.5 - radius);
+                    const double outside = std::hypot(std::max(qx, 0.0), std::max(qy, 0.0));
+                    const double inside = std::min(std::max(qx, qy), 0.0);
+                    const double d = outside + inside - radius;
+                    const double cov = std::clamp(0.5 - d, 0.0, 1.0);
+                    if (cov <= 0.0) { dst[static_cast<size_t>(yy) * W + xx] = 0; continue; }
+                    uint32_t blur = blurred[static_cast<size_t>(yy) * W + xx];
+                    double rr = (blur >> 16 & 0xFF) * 0.36 + tintR * 0.64;
+                    double gg = (blur >> 8 & 0xFF) * 0.36 + tintG * 0.64;
+                    double bb = (blur & 0xFF) * 0.36 + tintB * 0.64;
+                    if (d > -borderW) {
+                        double edge = std::clamp(1.0 - (-d) / borderW, 0.0, 1.0) * 0.44;
+                        rr = rr * (1.0 - edge) + 255.0 * edge;
+                        gg = gg * (1.0 - edge) + 255.0 * edge;
+                        bb = bb * (1.0 - edge) + 255.0 * edge;
+                    }
+                    int a = static_cast<int>(std::lround(glassAlpha * cov));
+                    dst[static_cast<size_t>(yy) * W + xx] =
+                        (static_cast<uint32_t>(a) << 24) |
+                        (static_cast<uint32_t>(std::lround(rr * a / 255.0)) << 16) |
+                        (static_cast<uint32_t>(std::lround(gg * a / 255.0)) << 8) |
+                        static_cast<uint32_t>(std::lround(bb * a / 255.0));
+                }
+            }
+
+            auto& ctx = timeTipWin.canvas();
+            ctx.resetState();
+            auto fillRect = [&](double rx, double ry, double rw, double rh, cat::RGBA col) {
+                ctx.setFillStyle(col);
+                ctx.beginPath();
+                ctx.moveTo(rx, ry); ctx.lineTo(rx + rw, ry); ctx.lineTo(rx + rw, ry + rh); ctx.lineTo(rx, ry + rh);
+                ctx.closePath(); ctx.fill();
+            };
+            fillRect(std::lround(18.0 * s), std::lround(30.0 * s), std::lround((W / s) - 36.0 * s), std::max(1.0, s),
+                     cat::RGBA{static_cast<uint8_t>(textR), static_cast<uint8_t>(textG), static_cast<uint8_t>(textB), 38});
+            static const char* const clockArt[16] = {
+                "................",".....KKKKKK.....","...KKCCCCCCKK...","..KCCCCCCCCCCK..","..KCCCWWCCCCCCK.",
+                ".KCCCCWWCCCCCCCK",".KCCCCWCCCCCCCCK",".KCCCCWWWWWCCCCK",".KCCCCCCCCCCCCK.",".KCCCCCCCCCCCCK.",
+                "..KCCCCCCCCCCK..","..KCCCCCCCCCCK..","...KKCCCCCCKK...",".....KKKKKK.....","................",
+                "................"
+            };
+            static const char* const coinArt[16] = {
+                ".......KK.......","....KKKKKKKK....","...KKYYYYYYKK...","..KKWWYYYYYYKK..","..KYWWYYYYYYYK..",
+                ".KKYYYYYYYYYYKK.",".KYYYYYYYYYYYYK.",".KYYYYYYYYYYYYK.",".KYYYYYYYYYYYYK.",".KYYYYYYYYYYYYK.",
+                ".KKYYYYYYYYYYKK.","..KYYYYYYYYYYK..","..KKYYYYYYYYKK..","...KKYYYYYYKK...","....KKKKKKKK....",
+                ".......KK......."
+            };
+            static const char* const heartArt[16] = {
+                "................","................","..KKKK....KKKK..",".KRRRRK..KRRRRK.","KRRPPRRKKRRPPRRK",
+                "KRRPPRRRRRRPPRRK","KRRRRRRRRRRRRRRK","KRRRRRRRRRRRRRRK",".KRRRRRRRRRRRRK.","..KRRRRRRRRRRK..",
+                "...KRRRRRRRRK...","....KRRRRRRK....",".....KRRRRK.....","......KRRK......",".......KK.......",
+                "................"
+            };
+            auto iconColor = [](char c) -> cat::RGBA {
+                switch (c) {
+                    case 'K': return {56, 39, 31, 255};
+                    case 'C': return {109, 203, 233, 255};
+                    case 'Y': return {252, 207, 104, 255};
+                    case 'W': return {255, 250, 230, 255};
+                    case 'R': return {239, 90, 131, 255};
+                    case 'P': return {255, 188, 204, 255};
+                    default: return {0, 0, 0, 0};
+                }
+            };
+            auto drawArt = [&](const char* const* art, double ox, double oy, double pixel) {
+                for (int yy = 0; yy < 16; ++yy) {
+                    for (int xx = 0; xx < 16; ++xx) {
+                        char c = art[yy][xx];
+                    if (c == '.') continue;
+                    ctx.setFillStyle(iconColor(c));
+                    // Snap each art pixel to a whole physical pixel boundary;
+                    // fractional DPI scaling then stays crisp instead of blurring.
+                    long x0 = std::lround(ox + xx * pixel), x1 = std::lround(ox + (xx + 1) * pixel);
+                    long y0 = std::lround(oy + yy * pixel), y1 = std::lround(oy + (yy + 1) * pixel);
+                    ctx.beginPath();
+                    ctx.moveTo(static_cast<double>(x0), static_cast<double>(y0));
+                    ctx.lineTo(static_cast<double>(x1), static_cast<double>(y0));
+                    ctx.lineTo(static_cast<double>(x1), static_cast<double>(y1));
+                    ctx.lineTo(static_cast<double>(x0), static_cast<double>(y1));
+                        ctx.closePath(); ctx.fill();
+                    }
+                }
+            };
+            drawArt(clockArt, 14.0 * s, 33.0 * s, 1.75 * s);
+            drawArt(coinArt,  14.0 * s, 66.0 * s, 1.75 * s);
+            drawArt(heartArt, 14.0 * s, 103.0 * s, 2.0 * s);
+            // Direct-feeding strip: eight clickable pixel food buttons in the
+            // same frosted panel. The actual click is resolved by the gesture
+            // controller from the global mouse hook.
+            auto feedPx = [&](double dip) { return static_cast<int>(std::lround(dip * s)); };
+            int slot = feedPx(36.0), iconPx = feedPx(28.0);
+            int stripX = (W - slot * 8) / 2, stripY = feedPx(148.0);
+            for (int xx = feedPx(18.0); xx < W - feedPx(18.0); ++xx) {
+                size_t di = static_cast<size_t>(feedPx(143.0)) * W + xx;
+                uint32_t bg = dst[di];
+                dst[di] = (bg & 0xFF000000u) | ((bg & 0x00FEFEFEu) >> 1);
+            }
+            raiseFeedLayoutValid = false;
+            for (int i = 0; i < 8; ++i) {
+                int bx = stripX + i * slot, by = stripY;
+                raiseFeedRects[i] = {x + bx, y + by, x + bx + slot, y + by + slot};
+                HBITMAP icon = makeRaiseFoodIconBitmap(i);
+                if (!icon) continue;
+                uint32_t pixels[16 * 16]{};
+                BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = 16; bi.bmiHeader.biHeight = -16;
+                bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+                HDC sdc = GetDC(nullptr);
+                int got = sdc ? GetDIBits(sdc, icon, 0, 16, pixels, &bi, DIB_RGB_COLORS) : 0;
+                if (sdc) ReleaseDC(nullptr, sdc);
+                DeleteObject(icon);
+                if (got != 16) continue;
+                int ox = bx + (slot - iconPx) / 2, oy = by + (slot - iconPx) / 2;
+                for (int iy = 0; iy < iconPx; ++iy) for (int ix = 0; ix < iconPx; ++ix) {
+                    int sx = ix * 16 / iconPx, sy = iy * 16 / iconPx;
+                    uint32_t sp = pixels[sy * 16 + sx];
+                    if ((sp >> 24) < 128) continue;
+                    uint32_t& dp = dst[static_cast<size_t>(oy + iy) * W + ox + ix];
+                    dp = (dp & 0xFF000000u) | (sp & 0x00FFFFFFu);
+                }
+                raiseFeedLayoutValid = true;
+            }
+            raisePanelX = x; raisePanelY = y;
+            raisePanelBaseW = W; raisePanelBaseH = H; raisePanelLightGlass = lightGlass;
+            raisePanelBase.assign(dst, dst + static_cast<size_t>(W) * H);
+        }
+
+        const int textR = lightGlass ? 32 : 248;
+        const int textG = lightGlass ? 34 : 249;
+        const int textB = lightGlass ? 44 : 252;
+        HDC screen = GetDC(nullptr);
+        if (!screen) return false;
+        auto blendText = [&](const std::wstring& text, int tx, int ty, int tw, int th, HFONT font, UINT fmt, COLORREF col) {
+            if (!font || tw <= 0 || th <= 0) return;
+            HDC dc = CreateCompatibleDC(screen);
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = tw;
+            bi.bmiHeader.biHeight = -th;
+            bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+            void* tb = nullptr;
+            HBITMAP bmp = dc ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &tb, nullptr, 0) : nullptr;
+            if (dc && bmp && tb) {
+                HGDIOBJ oldBmp = SelectObject(dc, bmp);
+                HGDIOBJ oldFont = SelectObject(dc, font);
+                std::memset(tb, 0, static_cast<size_t>(tw) * th * 4);
+                SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
+                RECT tr{0, 0, tw, th}; DrawTextW(dc, text.c_str(), -1, &tr, fmt | DT_NOPREFIX);
+                const uint32_t* mask = static_cast<const uint32_t*>(tb);
+                int sr = GetRValue(col), sg = GetGValue(col), sb = GetBValue(col);
+                for (int yy = 0; yy < th; ++yy) {
+                    for (int xx = 0; xx < tw; ++xx) {
+                        uint32_t mp = mask[static_cast<size_t>(yy) * tw + xx];
+                        int cov = std::max({static_cast<int>(mp & 0xFF), static_cast<int>((mp >> 8) & 0xFF),
+                                            static_cast<int>((mp >> 16) & 0xFF)});
+                        if (cov <= 0) continue;
+                        size_t di = static_cast<size_t>(ty + yy) * W + static_cast<size_t>(tx + xx);
+                        uint32_t bg = dst[di];
+                        int a = (bg >> 24) & 0xFF, br = (bg >> 16) & 0xFF, bgc = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+                        int oa = cov + a * (255 - cov) / 255;
+                        int orr = (sr * cov + br * (255 - cov)) / 255;
+                        int og = (sg * cov + bgc * (255 - cov)) / 255;
+                        int ob = (sb * cov + bb * (255 - cov)) / 255;
+                        dst[di] = (static_cast<uint32_t>(oa) << 24) | (static_cast<uint32_t>(orr) << 16) |
+                                  (static_cast<uint32_t>(og) << 8) | static_cast<uint32_t>(ob);
+                    }
+                }
+                SelectObject(dc, oldBmp); SelectObject(dc, oldFont);
+            }
+            if (bmp) DeleteObject(bmp);
+            if (dc) DeleteDC(dc);
+        };
+        const wchar_t* face = L"HarmonyOS Sans SC";
+        auto makeFont = [&](double dipPx, int weight) {
+            return CreateFontW(-std::max(9, static_cast<int>(std::lround(dipPx * s))), 0, 0, 0, weight,
+                               FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+        };
+        HFONT titleFont = makeFont(15.0, FW_SEMIBOLD);
+        HFONT labelFont = makeFont(15.0, FW_MEDIUM);
+        HFONT valueFont = makeFont(16.0, FW_SEMIBOLD);
+        HFONT levelFont = makeFont(20.0, FW_BOLD);
+        COLORREF ink = RGB(textR, textG, textB);
+        auto px = [&](double dip) { return static_cast<int>(std::lround(dip * s)); };
+        std::wstring panelTitle = L"养成模式 · " + std::wstring(raiseTitleFor(prog.level));
+        double paintNow = nowMs();
+        if (!raiseToastText.empty() && paintNow >= raiseToastStartMs && paintNow < raiseToastUntilMs) {
+            double tt = std::clamp((paintNow - raiseToastStartMs) / 950.0, 0.0, 1.0);
+            int rise = px(5.0 - 4.0 * tt);
+            COLORREF gold = RGB(255, static_cast<int>(214 + 22 * std::sin(tt * 3.14159)), 112);
+            blendText(raiseToastText, px(12.0), rise, W - px(24.0), px(25.0), titleFont,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE, lightGlass ? RGB(126, 71, 12) : gold);
+        } else {
+            blendText(panelTitle, 0, px(5.0), W, px(23.0), titleFont, DT_CENTER | DT_VCENTER | DT_SINGLELINE, ink);
+        }
+        int labelX = px(54.0), labelW = px(76.0);
+        blendText(L"养成总时间", labelX, px(33.0), labelW, px(29.0), labelFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ink);
+        blendText(L"金钱", labelX, px(66.0), labelW, px(29.0), labelFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ink);
+        blendText(L"好感度", labelX, px(100.0), labelW, px(38.0), labelFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ink);
+        int valueX = px(128.0), valueW = W - valueX - px(12.0);
+        unsigned long long totalSec = raiseActiveMs / 1000ULL;
+        wchar_t timeText[96]{};
+        swprintf_s(timeText, L"%02llu:%02llu:%02llu", totalSec / 3600ULL, (totalSec / 60ULL) % 60ULL, totalSec % 60ULL);
+        blendText(timeText, valueX, px(33.0), valueW, px(29.0), valueFont, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, ink);
+        blendText(std::to_wstring(raiseBalance()) + L" 元", valueX, px(66.0), valueW, px(29.0), valueFont,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE, ink);
+        blendText(L"(" + std::to_wstring(prog.exp) + L"/" + std::to_wstring(prog.need) + L") 经验",
+                  valueX, px(100.0), valueW, px(38.0), valueFont, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, ink);
+        blendText(L"¥", px(14.0), px(66.0), px(28.0), px(28.0), valueFont,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE, RGB(94, 59, 24));
+        blendText(std::to_wstring(prog.level), px(14.0), px(103.0), px(32.0), px(32.0), levelFont,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE, RGB(255, 255, 255));
+        if (titleFont) DeleteObject(titleFont);
+        if (labelFont) DeleteObject(labelFont);
+        if (valueFont) DeleteObject(valueFont);
+        if (levelFont) DeleteObject(levelFont);
+        ReleaseDC(nullptr, screen);
+        bool ok = timeTipWin.present(x, y, static_cast<uint8_t>(std::clamp(layerAlpha, 0, 255)));
+        if (!ok) timeTipWin.hide(false);
+        return ok;
+    }
+
+    bool showRaisePanel(double now, bool reuseBase = false, int layerAlpha = 255) {
+        updateRaiseClock(false);
+        RaiseProgress prog = raiseProgressFor(raiseTotalXp);
+        if (!drawRaisePanel(prog, reuseBase, layerAlpha)) return false;
+        if (!reuseBase) {
+            raisingPanelShown.store(true, std::memory_order_release);
+            raisePanelDismissRequested.store(false, std::memory_order_release);
+            raisePanelClickX.store(-1, std::memory_order_relaxed);
+            raisePanelClickY.store(-1, std::memory_order_relaxed);
+            // Do not reuse timeBubbleHeld: this panel stays open after the opening
+            // buttons are released and is dismissed by a fresh left click.
+            timeBubbleHeld = false;
+            timeBubbleHideAt = 0.0;
+        }
+        (void)now;
+        return true;
+    }
+
     bool showTimeBubble(double now, const std::wstring* overrideText = nullptr) {
+        raisingPanelShown = false;
         std::wstring text = overrideText ? *overrideText : L"0H0Min";
         if (!drawTimeBubble(text)) return false;
         timeBubbleText_ = text;
@@ -3310,6 +4753,8 @@ struct App {
     }
 
     void renderFrame(double now) {
+        updateRaiseClock();
+        updateRaisePanelGesture(now);
         updateTimeBubbleExpiry(now);
         if (suspended || closing || !ctrl) return;
         if (fpsStartMs == 0.0) fpsStartMs = now;
@@ -3414,6 +4859,24 @@ struct App {
             drawPose.head.x += 0.6 * nodAmount;
             drawPose.earL.pitch += 0.05 * nodAmount;
             drawPose.earR.pitch += 0.05 * nodAmount;
+        }
+        if (customCatEnabled) {
+            // Workshop colors are applied to the original procedural rig:
+            // every pose, animation, outline, shading and facial detail stays.
+            int style = std::clamp(customPatternStyle, 0, 3);
+            opts.coat = style >= 2 ? cat::CatCoat::Calico : cat::CatCoat::Orange;
+            opts.customColors = true;
+            opts.customFur = cat::RGBA::fromHex(customFur & 0xFFFFFFu);
+            opts.customPattern = cat::RGBA::fromHex(customPattern & 0xFFFFFFu);
+            opts.customEye = cat::RGBA::fromHex(customEye & 0xFFFFFFu);
+            opts.customPupil = cat::RGBA::fromHex(customPupil & 0xFFFFFFu);
+            opts.customPupilScale = std::clamp(customPupilSize, 15, 100) / 100.0;
+            opts.customPatternStyle = style;
+            uint32_t pat = customPattern & 0xFFFFFFu;
+            uint32_t accent = static_cast<uint32_t>(((pat >> 16 & 255) * 55 / 100) << 16 |
+                                                    ((pat >> 8 & 255) * 55 / 100) << 8 |
+                                                    ((pat & 255) * 55 / 100));
+            opts.customAccent = cat::RGBA::fromHex(style == 2 ? pat : accent);
         }
         rig.draw(ctx, drawPose, opts);
         ctx.restore();
@@ -3618,8 +5081,9 @@ struct App {
     }
 
     void changeCoat(cat::CatCoat next) {
-        if (next == coat) return;
+        if (next == coat && !customCatEnabled) return;
         coat = next;
+        customCatEnabled = false;
         savePrefs();
         refreshTaskbarText();
     }
@@ -3657,6 +5121,11 @@ struct App {
         int targetHz = (tier == 2) ? std::min(15, activeHz)
                      : (tier == 1) ? std::min(30, activeHz)
                                    : activeHz;
+        // Panel fade-in is a short, high-priority visual animation: run its
+        // ticks at the display's full refresh rate, not the low idle cadence
+        // and not the user's normal animation/FPS cap. Normal cadence resumes
+        // as soon as the fade has finished.
+        if (raisePanelFading || now < raiseToastUntilMs) targetHz = std::clamp(monHz, 30, 360);
         lastTargetHz_ = targetHz;
         bool lowPower = (targetHz < activeHz);
         inLowPowerTier.store(lowPower, std::memory_order_relaxed);
@@ -3666,6 +5135,787 @@ struct App {
         SetWaitableTimer(waitTimer, &due, 0, nullptr, nullptr, FALSE);
     }
 };
+
+
+// Frosted, rounded, clickable total-control panel for the tray's top-level menu.
+// Subsetting menus continue to use the native OS popup so all original commands,
+// nested check states and pixel food icons stay intact.
+struct GlassTrayPanel;
+static GlassTrayPanel* g_glassTray = nullptr;
+
+struct GlassTrayPanel {
+    struct Row {
+        UINT id = 0;
+        std::wstring text;
+        HMENU submenu = nullptr;
+        HBITMAP bitmap = nullptr;
+        bool separator = false, disabled = false, checked = false;
+        int top = 0, height = 0;
+    };
+    App* app = nullptr;
+    HWND hwnd = nullptr;
+    HDC mem = nullptr;
+    HBITMAP dib = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    uint32_t* bits = nullptr;
+    HFONT font = nullptr;
+    std::vector<Row> rows;
+    std::vector<uint32_t> blurred;
+    int W = 0, H = 0, sx = 0, sy = 0, hover = -1;
+    double s = 1.0;
+    bool done = false, activated = false;
+    UINT choice = 0;
+    HMENU choiceSub = nullptr;
+    POINT clickScreen{};
+    int fadeAlpha = 255;
+    ULONGLONG fadeStartTick = 0;
+    bool fading = false;
+
+    ~GlassTrayPanel() { cleanup(); }
+    void cleanup() {
+        if (g_glassTray == this) g_glassTray = nullptr;
+        if (hwnd) { DestroyWindow(hwnd); hwnd = nullptr; }
+        if (mem) { if (oldBmp) SelectObject(mem, oldBmp); oldBmp = nullptr; }
+        if (dib) { DeleteObject(dib); dib = nullptr; }
+        if (mem) { DeleteDC(mem); mem = nullptr; }
+        if (font) { DeleteObject(font); font = nullptr; }
+        bits = nullptr;
+    }
+
+    static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = g_glassTray;
+        switch (msg) {
+            case WM_MOUSEMOVE:
+                if (self) self->onMove(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+                return 0;
+            case WM_LBUTTONUP:
+                if (self) self->onClick(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+                return 0;
+            case WM_RBUTTONUP:
+                if (self) self->done = true;
+                return 0;
+            case WM_KEYDOWN:
+                if (wp == VK_ESCAPE && self) self->done = true;
+                return 0;
+            case WM_ACTIVATE:
+                if (self) {
+                    if (LOWORD(wp) == WA_INACTIVE) { if (self->activated) self->done = true; }
+                    else self->activated = true;
+                }
+                return 0;
+            case WM_MOUSEACTIVATE: return MA_ACTIVATE;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    bool prepare(HMENU root, App* owner) {
+        app = owner;
+        s = std::max(0.75, app->dpiScale);
+        HDC screen = GetDC(nullptr);
+        if (!screen) return false;
+        NONCLIENTMETRICSW ncm{}; ncm.cbSize = sizeof(ncm);
+        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+        font = CreateFontIndirectW(&ncm.lfMenuFont);
+        HDC dc = CreateCompatibleDC(screen);
+        HGDIOBJ old = font && dc ? SelectObject(dc, font) : nullptr;
+        TEXTMETRICW tm{};
+        GetTextMetricsW(dc, &tm);
+        int leftPad = static_cast<int>(std::lround(14.0 * s));
+        int checkSlot = static_cast<int>(std::lround(23.0 * s));
+        int gap = static_cast<int>(std::lround(8.0 * s));
+        int arrowSlot = static_cast<int>(std::lround(18.0 * s));
+        int rightPad = static_cast<int>(std::lround(14.0 * s));
+        int top = static_cast<int>(std::lround(8.0 * s));
+        int maxW = 0;
+        int count = GetMenuItemCount(root);
+        for (int i = 0; i < count; ++i) {
+            MENUITEMINFOW mi{};
+            wchar_t buf[512]{};
+            mi.cbSize = sizeof(mi);
+            mi.fMask = MIIM_STRING | MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_ID | MIIM_BITMAP;
+            mi.dwTypeData = buf; mi.cch = static_cast<UINT>(std::size(buf) - 1);
+            if (!GetMenuItemInfoW(root, static_cast<UINT>(i), TRUE, &mi)) continue;
+            Row row;
+            row.separator = (mi.fType & MFT_SEPARATOR) != 0;
+            row.id = mi.wID; row.submenu = mi.hSubMenu;
+            row.bitmap = (mi.hbmpItem && mi.hbmpItem != HBMMENU_CALLBACK) ? mi.hbmpItem : nullptr;
+            row.disabled = (mi.fState & (MF_DISABLED | MF_GRAYED)) != 0;
+            row.checked = (mi.fState & MF_CHECKED) != 0;
+            row.top = top;
+            if (row.separator) {
+                row.height = std::max(3, static_cast<int>(std::lround(9.0 * s)));
+            } else {
+                row.text = buf;
+                row.height = std::max(static_cast<int>(std::lround(28.0 * s)), static_cast<int>(tm.tmHeight) + static_cast<int>(std::lround(10.0 * s)));
+                SIZE ext{}; GetTextExtentPoint32W(dc, row.text.c_str(), static_cast<int>(row.text.size()), &ext);
+                int rowW = leftPad + checkSlot + gap + static_cast<int>(ext.cx) + (row.submenu ? arrowSlot : 0) + rightPad;
+                maxW = std::max(maxW, rowW);
+            }
+            top += row.height;
+            rows.push_back(std::move(row));
+        }
+        if (old) SelectObject(dc, old);
+        DeleteDC(dc);
+        ReleaseDC(nullptr, screen);
+        W = std::max(static_cast<int>(std::lround(200.0 * s)), maxW);
+        H = top + static_cast<int>(std::lround(8.0 * s));
+        POINT cur{}; GetCursorPos(&cur);
+        int gapOut = static_cast<int>(std::lround(7.0 * s));
+        sx = cur.x; sy = cur.y - H - gapOut;
+        HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            sx = std::clamp(sx, static_cast<int>(mi.rcWork.left) + 4, static_cast<int>(mi.rcWork.right) - W - 4);
+            if (sy < static_cast<int>(mi.rcWork.top) + 4) sy = cur.y + gapOut;
+            sy = std::clamp(sy, static_cast<int>(mi.rcWork.top) + 4, static_cast<int>(mi.rcWork.bottom) - H - 4);
+        }
+        HDC scr2 = GetDC(nullptr);
+        mem = CreateCompatibleDC(scr2);
+        BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        void* ptr = nullptr;
+        dib = CreateDIBSection(scr2, &bi, DIB_RGB_COLORS, &ptr, nullptr, 0);
+        ReleaseDC(nullptr, scr2);
+        if (!mem || !dib || !ptr || !font) return false;
+        oldBmp = SelectObject(mem, dib); bits = static_cast<uint32_t*>(ptr);
+        blurred = captureBlurredBackdrop(sx, sy, W, H, std::max(6, static_cast<int>(std::lround(22.0 * s))));
+        if (blurred.empty()) blurred.assign(static_cast<size_t>(W) * H, 0x00708090u);
+        return true;
+    }
+
+    void blendPx(size_t i, int sr, int sg, int sb, int sa) {
+        uint32_t d = bits[i];
+        int da = d >> 24, dr = d >> 16 & 255, dg = d >> 8 & 255, db = d & 255;
+        int oa = sa + da * (255 - sa) / 255;
+        int rr = (sr * sa + dr * (255 - sa)) / 255, gg = (sg * sa + dg * (255 - sa)) / 255, bb = (sb * sa + db * (255 - sa)) / 255;
+        bits[i] = (static_cast<uint32_t>(oa) << 24) | (static_cast<uint32_t>(rr) << 16) | (static_cast<uint32_t>(gg) << 8) | static_cast<uint32_t>(bb);
+    }
+
+    void drawText(const std::wstring& text, int x, int y, int w, int h, HFONT f, COLORREF col, UINT fmt) {
+        if (text.empty() || w <= 0 || h <= 0) return;
+        HDC screen = GetDC(nullptr);
+        HDC dc = CreateCompatibleDC(screen);
+        BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        void* tb = nullptr; HBITMAP bmp = dc ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &tb, nullptr, 0) : nullptr;
+        ReleaseDC(nullptr, screen);
+        if (dc && bmp && tb) {
+            HGDIOBJ ob = SelectObject(dc, bmp); HGDIOBJ of = SelectObject(dc, f);
+            std::memset(tb, 0, static_cast<size_t>(w) * h * 4);
+            SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
+            RECT rc{0, 0, w, h}; DrawTextW(dc, text.c_str(), -1, &rc, fmt | DT_NOPREFIX);
+            const uint32_t* mask = static_cast<const uint32_t*>(tb);
+            int sr = GetRValue(col), sg = GetGValue(col), sb = GetBValue(col);
+            for (int yy = 0; yy < h; ++yy) for (int xx = 0; xx < w; ++xx) {
+                uint32_t mp = mask[static_cast<size_t>(yy) * w + xx];
+                int cov = std::max({static_cast<int>(mp & 255), static_cast<int>((mp >> 8) & 255), static_cast<int>((mp >> 16) & 255)});
+                if (cov <= 0) continue;
+                size_t di = static_cast<size_t>(y + yy) * W + static_cast<size_t>(x + xx);
+                uint32_t bg = bits[di]; int a = bg >> 24, br = bg >> 16 & 255, bgc = bg >> 8 & 255, bb = bg & 255;
+                int oa = cov + a * (255 - cov) / 255;
+                int rr = (sr * cov + br * (255 - cov)) / 255, gg = (sg * cov + bgc * (255 - cov)) / 255, ob2 = (sb * cov + bb * (255 - cov)) / 255;
+                bits[di] = (static_cast<uint32_t>(oa) << 24) | (static_cast<uint32_t>(rr) << 16) | (static_cast<uint32_t>(gg) << 8) | static_cast<uint32_t>(ob2);
+            }
+            SelectObject(dc, ob); SelectObject(dc, of);
+        }
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+    }
+
+    void render() {
+        const int leftPad = static_cast<int>(std::lround(14.0 * s));
+        const int checkSlot = static_cast<int>(std::lround(23.0 * s));
+        const int gap = static_cast<int>(std::lround(8.0 * s));
+        const int arrowSlot = static_cast<int>(std::lround(18.0 * s));
+        const int rightPad = static_cast<int>(std::lround(14.0 * s));
+        const double radius = std::min(H * 0.5 - 0.5, 16.0 * s);
+        const double borderW = std::max(1.0, 1.1 * s);
+        for (int yy = 0; yy < H; ++yy) for (int xx = 0; xx < W; ++xx) {
+            const double px = xx + 0.5, py = yy + 0.5;
+            const double qx = std::fabs(px - W * 0.5) - (W * 0.5 - radius);
+            const double qy = std::fabs(py - H * 0.5) - (H * 0.5 - radius);
+            const double outside = std::hypot(std::max(qx, 0.0), std::max(qy, 0.0));
+            const double inside = std::min(std::max(qx, qy), 0.0);
+            const double d = outside + inside - radius;
+            const double cov = std::clamp(0.5 - d, 0.0, 1.0);
+            if (cov <= 0.0) { bits[static_cast<size_t>(yy) * W + xx] = 0; continue; }
+            uint32_t blur = blurred[static_cast<size_t>(yy) * W + xx];
+            double rr = (blur >> 16 & 255) * 0.22 + 24.0 * 0.78;
+            double gg = (blur >> 8 & 255) * 0.22 + 28.0 * 0.78;
+            double bb = (blur & 255) * 0.22 + 40.0 * 0.78;
+            if (d > -borderW) {
+                double e = std::clamp(1.0 - (-d) / borderW, 0.0, 1.0) * 0.42;
+                rr = rr * (1 - e) + 255 * e; gg = gg * (1 - e) + 255 * e; bb = bb * (1 - e) + 255 * e;
+            }
+            int a = static_cast<int>(std::lround(244.0 * cov));
+            bits[static_cast<size_t>(yy) * W + xx] = (static_cast<uint32_t>(a) << 24) |
+                (static_cast<uint32_t>(std::lround(rr * a / 255.0)) << 16) |
+                (static_cast<uint32_t>(std::lround(gg * a / 255.0)) << 8) | static_cast<uint32_t>(std::lround(bb * a / 255.0));
+        }
+        // soft blue rounded hover row
+        if (hover >= 0 && hover < static_cast<int>(rows.size())) {
+            const Row& row = rows[hover];
+            double rx = 6.0 * s, ry = row.top + 2.0 * s, rw = W - 12.0 * s, rh = row.height - 4.0 * s, rr = 8.0 * s;
+            for (int yy = std::max(0, row.top); yy < std::min(H, row.top + row.height); ++yy) for (int xx = 0; xx < W; ++xx) {
+                double dx = std::fabs(xx + 0.5 - (rx + rw * .5)) - (rw * .5 - rr);
+                double dy = std::fabs(yy + 0.5 - (ry + rh * .5)) - (rh * .5 - rr);
+                double d = std::hypot(std::max(dx, 0.0), std::max(dy, 0.0)) + std::min(std::max(dx, dy), 0.0) - rr;
+                double cov = std::clamp(0.5 - d, 0.0, 1.0); if (cov <= 0) continue;
+                blendPx(static_cast<size_t>(yy) * W + xx, 72, 153, 255, static_cast<int>(std::lround(205.0 * cov)));
+            }
+        }
+        for (const Row& row : rows) {
+            if (row.separator) {
+                int y = row.top + row.height / 2;
+                for (int x = leftPad; x < W - rightPad; ++x) blendPx(static_cast<size_t>(y) * W + x, 255, 255, 255, 34);
+                continue;
+            }
+            COLORREF ink = row.disabled ? RGB(175, 181, 192) : RGB(252, 250, 244);
+            if (row.checked) drawText(L"✓", leftPad, row.top, checkSlot, row.height, font, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            else if (row.bitmap) {
+                // Food pixel art is stored as a 16x16 32-bit DIB. Blit it into
+                // the premultiplied panel buffer so nested glass menus retain it.
+                uint32_t pixels[16 * 16]{};
+                BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = 16; bi.bmiHeader.biHeight = -16;
+                bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+                HDC sdc = GetDC(nullptr);
+                int got = sdc ? GetDIBits(sdc, row.bitmap, 0, 16, pixels, &bi, DIB_RGB_COLORS) : 0;
+                if (sdc) ReleaseDC(nullptr, sdc);
+                if (got == 16) {
+                    int ox = leftPad + (checkSlot - 16) / 2;
+                    int oy = row.top + (row.height - 16) / 2;
+                    for (int iy = 0; iy < 16; ++iy) for (int ix = 0; ix < 16; ++ix) {
+                        uint32_t p = pixels[iy * 16 + ix];
+                        int a = p >> 24;
+                        if (a <= 0) continue;
+                        blendPx(static_cast<size_t>(oy + iy) * W + ox + ix, p >> 16 & 255, p >> 8 & 255, p & 255, a);
+                    }
+                }
+            }
+            int tx = leftPad + checkSlot + gap;
+            int tw = W - tx - rightPad - (row.submenu ? arrowSlot : 0);
+            drawText(row.text, tx, row.top, tw, row.height, font, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            if (row.submenu) drawText(L"›", W - rightPad - arrowSlot, row.top, arrowSlot, row.height, font, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        POINT dst{sx, sy}; SIZE sz{W, H}; POINT src{0, 0};
+        BLENDFUNCTION bf{AC_SRC_OVER, 0, static_cast<BYTE>(fadeAlpha), AC_SRC_ALPHA};
+        UpdateLayeredWindow(hwnd, nullptr, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+    }
+
+    void onFadeTick() {
+        if (!fading) return;
+        double t = std::clamp(static_cast<double>(GetTickCount64() - fadeStartTick) / 220.0, 0.0, 1.0);
+        int alpha = t >= 1.0 ? 255 : static_cast<int>(std::lround((1.0 - std::pow(1.0 - t, 3.0)) * 255.0));
+        if (alpha != fadeAlpha) { fadeAlpha = alpha; render(); }
+        if (t >= 1.0) fading = false;
+    }
+
+    int rowAt(int x, int y) const {
+        (void)x;
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (y >= rows[i].top && y < rows[i].top + rows[i].height) return static_cast<int>(i);
+        return -1;
+    }
+    void onMove(int x, int y) {
+        int i = rowAt(x, y);
+        if (i >= 0 && (rows[i].separator || rows[i].disabled)) i = -1;
+        if (i != hover) { hover = i; render(); }
+    }
+    void onClick(int x, int y) {
+        int i = rowAt(x, y);
+        if (i < 0 || rows[i].separator || rows[i].disabled) return;
+        choice = rows[i].id; choiceSub = rows[i].submenu;
+        clickScreen = {sx + x, sy + y}; done = true;
+    }
+    UINT run(HMENU root) {
+        static bool registered = false;
+        if (!registered) {
+            WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = wndProc; wc.hInstance = app->hInst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"CatCursorGlassTrayWnd";
+            if (!RegisterClassExW(&wc)) return TrackPopupMenuEx(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, app->msgHwnd, nullptr);
+            registered = true;
+        }
+        hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"CatCursorGlassTrayWnd", L"",
+                               WS_POPUP, sx, sy, W, H, nullptr, nullptr, app->hInst, nullptr);
+        if (!hwnd) return TrackPopupMenuEx(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, app->msgHwnd, nullptr);
+        g_glassTray = this;
+        fadeAlpha = 0;
+        fading = true;
+        fadeStartTick = GetTickCount64();
+        render();
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        activated = true;
+        MSG msg{};
+        HANDLE fadeTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!fadeTimer) fadeTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        int fadeHz = std::clamp(app->monHz, 30, 360);
+        while (!done) {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) { PostQuitMessage(static_cast<int>(msg.wParam)); done = true; break; }
+                TranslateMessage(&msg); DispatchMessageW(&msg);
+                if (done) break;
+            }
+            if (done) break;
+            if (fading && fadeTimer) {
+                // Pace the fade with a high-resolution waitable timer at the
+                // monitor's full native refresh rate (SetTimer coalesces ~15ms).
+                LARGE_INTEGER due{};
+                due.QuadPart = -static_cast<LONGLONG>(10000000.0 / fadeHz);
+                SetWaitableTimer(fadeTimer, &due, 0, nullptr, nullptr, FALSE);
+                DWORD wr = MsgWaitForMultipleObjects(1, &fadeTimer, FALSE, INFINITE, QS_ALLINPUT);
+                if (wr == WAIT_OBJECT_0) onFadeTick();
+            } else {
+                BOOL r = GetMessageW(&msg, nullptr, 0, 0);
+                if (r <= 0) { if (r == 0) PostQuitMessage(static_cast<int>(msg.wParam)); break; }
+                TranslateMessage(&msg); DispatchMessageW(&msg);
+            }
+        }
+        if (fadeTimer) CloseHandle(fadeTimer);
+        HMENU sub = choiceSub; UINT chosen = choice; POINT anchor = clickScreen;
+        cleanup();
+        if (sub) {
+            SetForegroundWindow(app->msgHwnd);
+            // Every nested options panel uses the same frosted-glass rounded
+            // window recursively instead of falling back to a native popup.
+            chosen = runGlassTrayPanel(app, sub);
+        }
+        return chosen;
+    }
+};
+
+UINT runGlassTrayPanel(App* app, HMENU root) {
+    GlassTrayPanel panel;
+    if (!panel.prepare(root, app)) return 0;
+    return panel.run(root);
+}
+
+
+
+
+// Creative color workshop: recolors the original animated CatRig model, with
+// selectable pattern styles and independent sclera/pupil colors plus pupil size.
+namespace creativeui {
+struct ImageTheme {
+    uint32_t fur = 0xFFF4A24Bu, pattern = 0xFFC45E1Au, sclera = 0xFFFFF3D6u, pupil = 0xFF2B1608u;
+    int style = 0, size = 55, distinctColors = 1;
+    double stripeScore = 0.0;
+};
+
+inline int colorChannel(uint32_t c, int shift) { return static_cast<int>((c >> shift) & 255u); }
+inline double colorDistance(uint32_t a, uint32_t b) {
+    double dr = colorChannel(a, 16) - colorChannel(b, 16);
+    double dg = colorChannel(a, 8) - colorChannel(b, 8);
+    double db = colorChannel(a, 0) - colorChannel(b, 0);
+    return std::sqrt(dr * dr + dg * dg + db * db);
+}
+inline uint32_t mixRgb(uint32_t a, uint32_t b, double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    uint32_t r = static_cast<uint32_t>(std::lround((a >> 16 & 255) * (1.0 - t) + (b >> 16 & 255) * t));
+    uint32_t g = static_cast<uint32_t>(std::lround((a >> 8 & 255) * (1.0 - t) + (b >> 8 & 255) * t));
+    uint32_t bl = static_cast<uint32_t>(std::lround((a & 255) * (1.0 - t) + (b & 255) * t));
+    return 0xFF000000u | (r << 16) | (g << 8) | bl;
+}
+inline double colorLuma(uint32_t c) { return 0.2126 * (c >> 16 & 255) + 0.7152 * (c >> 8 & 255) + 0.0722 * (c & 255); }
+inline std::wstring hexColor(uint32_t c) {
+    wchar_t b[16]{}; std::swprintf(b, 16, L"#%06X", c & 0xFFFFFFu); return b;
+}
+
+// Palette extraction for uploaded images. ARGB pixels are sampled on a coarse
+// grid, borders resembling the corner background are ignored, dominant colors
+// are clustered, then spatial transitions between primary and pattern tones are
+// used to suggest tabby stripes vs. larger cow/calico patches.
+inline bool analyzeImageTheme(const std::vector<uint32_t>& pixels, int w, int h, ImageTheme& out) {
+    if (w <= 0 || h <= 0 || pixels.size() < static_cast<size_t>(w) * h) return false;
+    uint32_t corners[4] = {pixels.front(), pixels[w - 1], pixels[static_cast<size_t>(h - 1) * w], pixels.back()};
+    auto foreground = [&](uint32_t c) {
+        if ((c >> 24) < 128) return false;
+        for (uint32_t bg : corners) if ((bg >> 24) >= 200 && colorDistance(c, bg) < 36.0) return false;
+        return true;
+    };
+    int step = std::max(1, std::min(w, h) / 110);
+    std::vector<uint32_t> samples; samples.reserve(16000);
+    for (int y = 0; y < h; y += step) for (int x = 0; x < w; x += step) {
+        uint32_t raw = pixels[static_cast<size_t>(y) * w + x];
+        if (foreground(raw)) samples.push_back(raw | 0xFF000000u);
+    }
+    if (samples.size() < 12) return false;
+    struct Bin { unsigned count = 0; uint32_t sr = 0, sg = 0, sb = 0; };
+    std::vector<Bin> bins(32768);
+    for (uint32_t c : samples) {
+        int r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255;
+        size_t idx = static_cast<size_t>(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+        bins[idx].count++; bins[idx].sr += r; bins[idx].sg += g; bins[idx].sb += b;
+    }
+    std::vector<int> populated;
+    for (int i = 0; i < static_cast<int>(bins.size()); ++i) if (bins[i].count) populated.push_back(i);
+    std::sort(populated.begin(), populated.end(), [&](int a, int b) { return bins[a].count > bins[b].count; });
+    std::vector<uint32_t> seeds;
+    for (int id : populated) {
+        auto& bn = bins[id]; uint32_t c = 0xFF000000u | ((bn.sr / bn.count) << 16) | ((bn.sg / bn.count) << 8) | (bn.sb / bn.count);
+        bool isFar = true; for (uint32_t s : seeds) if (colorDistance(s, c) < 52.0) { isFar = false; break; }
+        if (isFar) seeds.push_back(c);
+        if (seeds.size() >= 5) break;
+    }
+    if (seeds.empty()) return false;
+    struct Cluster { uint32_t rgb; unsigned long long count; };
+    std::vector<Cluster> clusters; for (uint32_t s : seeds) clusters.push_back({s, 0});
+    for (int iter = 0; iter < 4; ++iter) {
+        std::vector<double> sr(clusters.size()), sg(clusters.size()), sb(clusters.size());
+        std::vector<unsigned long long> count(clusters.size());
+        for (uint32_t c : samples) {
+            size_t best = 0; double bd = 1e30;
+            for (size_t k = 0; k < clusters.size(); ++k) { double d = colorDistance(c, clusters[k].rgb); if (d < bd) { bd = d; best = k; } }
+            sr[best] += c >> 16 & 255; sg[best] += c >> 8 & 255; sb[best] += c & 255; count[best]++;
+        }
+        for (size_t k = 0; k < clusters.size(); ++k) if (count[k]) {
+            clusters[k].rgb = 0xFF000000u | (static_cast<uint32_t>(std::lround(sr[k] / count[k])) << 16) | (static_cast<uint32_t>(std::lround(sg[k] / count[k])) << 8) | static_cast<uint32_t>(std::lround(sb[k] / count[k]));
+            clusters[k].count = count[k];
+        }
+    }
+    std::vector<Cluster> live; for (auto& c : clusters) if (c.count) live.push_back(c);
+    std::sort(live.begin(), live.end(), [](const Cluster& a, const Cluster& b) { return a.count > b.count; });
+    std::vector<Cluster> merged;
+    for (auto& c : live) {
+        bool found = false;
+        for (auto& m : merged) if (colorDistance(m.rgb, c.rgb) < 32.0) {
+            unsigned long long total = m.count + c.count;
+            m.rgb = mixRgb(m.rgb, c.rgb, static_cast<double>(c.count) / total); m.count = total; found = true; break;
+        }
+        if (!found) merged.push_back(c);
+    }
+    std::sort(merged.begin(), merged.end(), [](const Cluster& a, const Cluster& b) { return a.count > b.count; });
+    if (merged.empty()) return false;
+    unsigned long long total = samples.size();
+    out = ImageTheme{};
+    out.fur = merged[0].rgb;
+    int second = -1;
+    for (size_t k = 1; k < merged.size(); ++k) if (merged[k].count * 1000ULL >= total * 35ULL && colorDistance(merged[k].rgb, out.fur) >= 26.0) { second = static_cast<int>(k); break; }
+    int distinct = 0;
+    for (auto& c : merged) if (c.count * 100ULL >= total * 6ULL && colorDistance(c.rgb, out.fur) >= 38.0) ++distinct;
+    out.distinctColors = std::max(1, distinct);
+    if (second < 0) {
+        out.style = 0;
+        out.pattern = mixRgb(out.fur, 0xFF18151Eu, 0.30);
+        out.stripeScore = 0.0;
+    } else {
+        out.pattern = merged[second].rgb;
+        long long changed = 0, edges = 0;
+        auto classify = [&](uint32_t c) { return colorDistance(c, out.pattern) < colorDistance(c, out.fur) ? 1 : 0; };
+        for (int y = 0; y < h; y += step) for (int x = 0; x < w; x += step) {
+            uint32_t c = pixels[static_cast<size_t>(y) * w + x];
+            if (!foreground(c)) continue;
+            int here = classify(c | 0xFF000000u);
+            if (x + step < w) { uint32_t n = pixels[static_cast<size_t>(y) * w + x + step]; if (foreground(n)) { ++edges; if (here != classify(n | 0xFF000000u)) ++changed; } }
+            if (y + step < h) { uint32_t n = pixels[static_cast<size_t>(y + step) * w + x]; if (foreground(n)) { ++edges; if (here != classify(n | 0xFF000000u)) ++changed; } }
+        }
+        out.stripeScore = edges ? static_cast<double>(changed) / static_cast<double>(edges) : 0.0;
+        if (out.stripeScore >= 0.05) out.style = 1;
+        else if (distinct >= 2) out.style = 3;
+        else out.style = 2;
+    }
+    // Derived eyes harmonize with the sampled coat; users can fine-tune later.
+    out.sclera = mixRgb(out.fur, 0xFFFFFFFFu, 0.76);
+    uint32_t darkest = out.fur; double dl = colorLuma(out.fur);
+    for (auto& c : merged) if (c.count * 200ULL >= total * 3ULL && colorLuma(c.rgb) < dl) { dl = colorLuma(c.rgb); darkest = c.rgb; }
+    if (dl > 95.0 || colorDistance(darkest, out.fur) < 22.0) darkest = mixRgb(out.pattern, 0xFF100E16u, 0.45);
+    out.pupil = darkest;
+    out.size = 52;
+    return true;
+}
+
+inline bool loadImageThemeFile(const std::wstring& path, ImageTheme& out) {
+    Gdiplus::Bitmap source(path.c_str());
+    if (source.GetLastStatus() != Gdiplus::Ok) return false;
+    UINT ow = source.GetWidth(), oh = source.GetHeight();
+    if (ow < 4 || oh < 4 || ow > 20000 || oh > 20000) return false;
+    double scale = std::min(1.0, 180.0 / static_cast<double>(std::max(ow, oh)));
+    int sw = std::max(4, static_cast<int>(std::lround(ow * scale)));
+    int sh = std::max(4, static_cast<int>(std::lround(oh * scale)));
+    Gdiplus::Bitmap small(sw, sh, PixelFormat32bppARGB);
+    if (small.GetLastStatus() != Gdiplus::Ok) return false;
+    {
+        Gdiplus::Graphics g(&small);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+        g.DrawImage(&source, Gdiplus::Rect(0, 0, sw, sh));
+    }
+    Gdiplus::Rect rc(0, 0, sw, sh); Gdiplus::BitmapData data{};
+    if (small.LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data) != Gdiplus::Ok) return false;
+    std::vector<uint32_t> pixels(static_cast<size_t>(sw) * sh);
+    for (int y = 0; y < sh; ++y) std::memcpy(pixels.data() + static_cast<size_t>(y) * sw,
+        reinterpret_cast<const unsigned char*>(data.Scan0) + static_cast<ptrdiff_t>(y) * data.Stride, static_cast<size_t>(sw) * sizeof(uint32_t));
+    small.UnlockBits(&data);
+    return analyzeImageTheme(pixels, sw, sh, out);
+}
+
+struct Workshop {
+    App* app = nullptr;
+    HWND hwnd = nullptr;
+    struct ColorState {
+        uint32_t fur=0xFFF4A24Bu, pattern=0xFFC45E1Au, sclera=0xFFFFF3D6u, pupil=0xFF2B1608u;
+        int size=55, style=1, tmpl=0;
+    };
+    ColorState colors;
+    std::vector<ColorState> undo;
+    int slot = 0; // 0 fur, 1 pattern color, 2 eye white/iris, 3 pupil
+    bool sliderDrag = false, done = false;
+    double animTime = 0.0, lastTick = 0.0;
+    std::wstring status = L"选模板起稿或上传图片自动取色，再为毛色、花纹和眼睛微调。";
+    cat::CatRig previewRig;
+    cat::Canvas2D preview;
+    RECT previewRect{40, 116, 424, 500};
+    RECT tmplRect[6]{}, patternRect[4]{}, regionRect[4]{}, swatchRect[14]{};
+    RECT btnUpload{}, btnCustom{}, btnUndo{}, btnBlank{}, btnApply{}, btnBuiltin{}, btnClose{};
+    RECT sliderHit{536, 573, 826, 608}, sliderTrack{543, 586, 820, 598};
+    static constexpr int kMinPupil = 15, kMaxPupil = 100;
+    uint32_t palette[14] = {
+        0xFF38271F, 0xFF6C4A35, 0xFFF4A24B, 0xFFFFD58A, 0xFFFFF4E6, 0xFFD95753,
+        0xFFF993AC, 0xFF77B168, 0xFF5E9BD6, 0xFF8B70C9, 0xFF6BCFC3, 0xFF8B8F9B,
+        0xFFFFFFFF, 0xFF18151E
+    };
+    struct TemplateDef { const wchar_t* name; uint32_t fur, pattern, sclera, pupil; int size, style; };
+    static const TemplateDef& tmpl(int i) {
+        static const TemplateDef defs[5] = {
+            {L"蜜橘", 0xFFF4A24Bu, 0xFFC45E1Au, 0xFFFFF3D6u, 0xFF2B1608u, 48, 1},
+            {L"焦糖狸花", 0xFFD2A070u, 0xFF805437u, 0xFFEAD4A6u, 0xFF2D1B12u, 34, 1},
+            {L"薄荷奶盖", 0xFFA3E2D0u, 0xFF4B9D8Au, 0xFFF4FFF9u, 0xFF23545Au, 58, 2},
+            {L"蓝莓云朵", 0xFFACCBF5u, 0xFF6F89C8u, 0xFFEEF5FFu, 0xFF29375Cu, 62, 3},
+            {L"玄墨金瞳", 0xFF3B3545u, 0xFF1D1A24u, 0xFFFFD85Bu, 0xFF18131Au, 26, 0},
+        };
+        return defs[i];
+    }
+    static uint32_t accentFor(uint32_t pat) {
+        return static_cast<uint32_t>(((pat >> 16 & 255) * 55 / 100) << 16 |
+                                     ((pat >> 8 & 255) * 55 / 100) << 8 |
+                                     ((pat & 255) * 55 / 100));
+    }
+    void layout() {
+        for (int i = 0; i < 6; ++i) tmplRect[i] = {450 + (i % 2) * 204, 120 + (i / 2) * 49, 640 + (i % 2) * 204, 158 + (i / 2) * 49};
+        for (int i = 0; i < 4; ++i) {
+            patternRect[i] = {450 + i * 106, 298, 548 + i * 106, 334};
+            regionRect[i] = {450 + i * 106, 370, 548 + i * 106, 406};
+        }
+        for (int i = 0; i < 14; ++i) swatchRect[i] = {450 + (i % 7) * 38, 444 + (i / 7) * 36, 478 + (i % 7) * 38, 472 + (i / 7) * 36};
+        btnUpload = {450, 518, 546, 552}; btnCustom = {554, 518, 680, 552}; btnUndo = {688, 519, 758, 552}; btnBlank = {766, 519, 868, 552};
+        btnApply = {450, 660, 616, 702}; btnBuiltin = {626, 660, 800, 702}; btnClose = {40, 660, 180, 702};
+    }
+    void remember() { undo.push_back(colors); if (undo.size() > 24) undo.erase(undo.begin()); }
+    void loadTemplate(int id) {
+        remember();
+        if (id >= 0 && id < 5) { auto& d = tmpl(id); colors = {d.fur, d.pattern, d.sclera, d.pupil, d.size, d.style, id}; }
+        else colors = {0xFFFFFBF3u, 0xFFD8D0C0u, 0xFFF9FBFFu, 0xFF363844u, 55, 1, 5};
+    }
+    uint32_t& activeColor() { return slot == 0 ? colors.fur : slot == 1 ? colors.pattern : slot == 2 ? colors.sclera : colors.pupil; }
+    uint32_t activeColor() const { return slot == 0 ? colors.fur : slot == 1 ? colors.pattern : slot == 2 ? colors.sclera : colors.pupil; }
+    void setPupilFromX(int x) {
+        int pct = static_cast<int>(std::lround((std::clamp(x, static_cast<int>(sliderTrack.left), static_cast<int>(sliderTrack.right)) - sliderTrack.left) * 100.0 / (sliderTrack.right - sliderTrack.left)));
+        pct = std::clamp(pct, kMinPupil, kMaxPupil);
+        if (pct != colors.size) { colors.size = pct; colors.tmpl = -1; }
+    }
+    bool in(const RECT& r, int x, int y) const { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
+    static void text(HDC dc, const std::wstring& s, RECT r, HFONT f, COLORREF c, UINT flags) {
+        SelectObject(dc, f); SetTextColor(dc, c); SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, s.c_str(), static_cast<int>(s.size()), &r, flags | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    void button(HDC dc, const RECT& r, const std::wstring& label, HFONT f, COLORREF bg, COLORREF fg) {
+        HBRUSH b = CreateSolidBrush(bg); HPEN p = CreatePen(PS_SOLID, 1, RGB(50, 49, 55)); HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, 10, 10); SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b); DeleteObject(p);
+        RECT tr = r; tr.left += 4; tr.right -= 4; text(dc, label, tr, f, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    void fillRound(HDC dc, const RECT& r, COLORREF color) {
+        HBRUSH b = CreateSolidBrush(color); HPEN p = CreatePen(PS_SOLID, 1, color); HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, r.bottom - r.top, r.bottom - r.top); SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b); DeleteObject(p);
+    }
+    void applyColorOpts(cat::CatRig::DrawOpts& opts) const {
+        opts.customColors = true;
+        opts.customFur = cat::RGBA::fromHex(colors.fur & 0xFFFFFFu);
+        opts.customPattern = cat::RGBA::fromHex(colors.pattern & 0xFFFFFFu);
+        opts.customEye = cat::RGBA::fromHex(colors.sclera & 0xFFFFFFu);
+        opts.customPupil = cat::RGBA::fromHex(colors.pupil & 0xFFFFFFu);
+        opts.customPupilScale = std::clamp(colors.size, kMinPupil, kMaxPupil) / 100.0;
+        opts.customPatternStyle = std::clamp(colors.style, 0, 3);
+        opts.coat = opts.customPatternStyle >= 2 ? cat::CatCoat::Calico : cat::CatCoat::Orange;
+        uint32_t pat = colors.pattern & 0xFFFFFFu;
+        opts.customAccent = cat::RGBA::fromHex(opts.customPatternStyle == 2 ? pat : accentFor(pat));
+    }
+    void paintPreview(HDC mem) {
+        int w = 384, h = 384;
+        preview.resize(w, h, nullptr); preview.resetState(); preview.clear();
+        cat::CatPose pose = cat::CatClips::instance().eval(cat::ClipId::Idle, animTime, -22.0 * cat::DEG);
+        cat::CatRig::DrawOpts opts;
+        opts.x = 192.0; opts.y = 208.0; opts.scale = 1.50;
+        applyColorOpts(opts);
+        opts.hasView = true; opts.view[0] = 0; opts.view[1] = 0; opts.view[2] = w; opts.view[3] = h;
+        previewRig.draw(preview, pose, opts);
+        std::vector<uint32_t> out(static_cast<size_t>(w) * h, 0xFFF4EDE0u);
+        const uint32_t* src = preview.pixels();
+        if (src) for (size_t i = 0; i < out.size(); ++i) {
+            uint32_t p = src[i]; int a = p >> 24; if (!a) continue;
+            int rr = ((p >> 16) & 255) + 244 * (255 - a) / 255;
+            int gg = ((p >> 8) & 255) + 237 * (255 - a) / 255;
+            int bb = (p & 255) + 224 * (255 - a) / 255;
+            out[i] = 0xFF000000u | (static_cast<uint32_t>(std::min(255, rr)) << 16) | (static_cast<uint32_t>(std::min(255, gg)) << 8) | static_cast<uint32_t>(std::min(255, bb));
+        }
+        BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        StretchDIBits(mem, previewRect.left, previewRect.top, w, h, 0, 0, w, h, out.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(56, 53, 63)); HGDIOBJ op = SelectObject(mem, pen); HGDIOBJ ob = SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
+        Rectangle(mem, previewRect.left - 1, previewRect.top - 1, previewRect.right + 1, previewRect.bottom + 1); SelectObject(mem, op); SelectObject(mem, ob); DeleteObject(pen);
+    }
+    void paint() {
+        PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps); RECT cr{}; GetClientRect(hwnd, &cr); int w = cr.right, h = cr.bottom;
+        HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, w, h); HGDIOBJ old = SelectObject(mem, bmp);
+        HBRUSH bg = CreateSolidBrush(RGB(249, 245, 236)); FillRect(mem, &cr, bg); DeleteObject(bg);
+        HFONT title = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+        HFONT body = CreateFontW(-17, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+        HFONT small = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+        text(mem, L"创意工坊 · 给原版小猫上色", {32, 18, w - 24, 62}, title, RGB(41, 36, 52), DT_LEFT | DT_SINGLELINE);
+        text(mem, L"实时预览原版动画模型：所有动作、明暗和五官都保留，只替换你选择的颜色与花纹。", {34, 68, w - 24, 94}, small, RGB(106, 97, 103), DT_LEFT | DT_SINGLELINE);
+        paintPreview(mem);
+        text(mem, L"选择基础配色模板", {450, 96, 880, 120}, body, RGB(56, 48, 58), DT_LEFT | DT_SINGLELINE);
+        for (int i = 0; i < 6; ++i) {
+            bool sel = colors.tmpl == i;
+            button(mem, tmplRect[i], L"", small, sel ? RGB(255, 225, 166) : RGB(255, 252, 245), RGB(45, 39, 48));
+            int sx = tmplRect[i].left + 11, sy = tmplRect[i].top + 9;
+            uint32_t c = i < 5 ? tmpl(i).fur : 0xFFFEFCF6u;
+            HBRUSH b = CreateSolidBrush(RGB((c >> 16) & 255, (c >> 8) & 255, c & 255)); HPEN p = CreatePen(PS_SOLID, 1, RGB(82, 71, 74)); HGDIOBJ ob = SelectObject(mem, b), op = SelectObject(mem, p);
+            Ellipse(mem, sx, sy, sx + 26, sy + 26); SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(b); DeleteObject(p);
+            if (i < 5) { uint32_t c2 = tmpl(i).pattern; HBRUSH b2 = CreateSolidBrush(RGB((c2 >> 16) & 255, (c2 >> 8) & 255, c2 & 255)); RECT sr{sx + 5, sy + 14, sx + 21, sy + 19}; FillRect(mem, &sr, b2); DeleteObject(b2); }
+            RECT tr{tmplRect[i].left + 46, tmplRect[i].top + 4, tmplRect[i].right - 4, tmplRect[i].bottom - 3};
+            text(mem, i < 5 ? tmpl(i).name : L"空白模板", tr, small, RGB(40, 34, 46), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        text(mem, L"替换花纹", {450, 271, 880, 296}, body, RGB(56, 48, 58), DT_LEFT | DT_SINGLELINE);
+        const wchar_t* patternNames[4] = {L"纯色", L"虎斑", L"奶牛斑块", L"三色拼布"};
+        for (int i = 0; i < 4; ++i) {
+            bool sel = colors.style == i;
+            button(mem, patternRect[i], patternNames[i], small, sel ? RGB(255, 225, 166) : RGB(252, 248, 240), sel ? RGB(54, 38, 25) : RGB(56, 51, 60));
+        }
+        text(mem, L"选择上色区域", {450, 346, 880, 368}, body, RGB(56, 48, 58), DT_LEFT | DT_SINGLELINE);
+        const wchar_t* regNames[4] = {L"主毛色", L"花纹色", L"眼白", L"瞳孔"};
+        uint32_t vals[4] = {colors.fur, colors.pattern, colors.sclera, colors.pupil};
+        for (int i = 0; i < 4; ++i) {
+            button(mem, regionRect[i], L"", small, RGB(252, 248, 240), slot == i ? RGB(232, 126, 52) : RGB(58, 51, 60));
+            HBRUSH b = CreateSolidBrush(RGB((vals[i] >> 16) & 255, (vals[i] >> 8) & 255, vals[i] & 255));
+            RECT sr{regionRect[i].right - 25, regionRect[i].top + 9, regionRect[i].right - 8, regionRect[i].bottom - 9}; FillRect(mem, &sr, b); DeleteObject(b);
+            RECT tr{regionRect[i].left + 8, regionRect[i].top + 3, regionRect[i].right - 27, regionRect[i].bottom - 3};
+            text(mem, regNames[i], tr, small, RGB(45, 39, 50), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        for (int i = 0; i < 14; ++i) {
+            HBRUSH b = CreateSolidBrush(RGB((palette[i] >> 16) & 255, (palette[i] >> 8) & 255, palette[i] & 255)); FillRect(mem, &swatchRect[i], b); DeleteObject(b);
+            HPEN pen = CreatePen(PS_SOLID, activeColor() == palette[i] ? 3 : 1, activeColor() == palette[i] ? RGB(232, 126, 52) : RGB(112, 102, 102)); HGDIOBJ oldPen = SelectObject(mem, pen); HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(HOLLOW_BRUSH)); Rectangle(mem, swatchRect[i].left, swatchRect[i].top, swatchRect[i].right, swatchRect[i].bottom); SelectObject(mem, oldBrush); SelectObject(mem, oldPen); DeleteObject(pen);
+        }
+        button(mem, btnUpload, L"上传图片", small, RGB(105, 157, 217), RGB(255, 255, 255));
+        button(mem, btnCustom, L"自定义颜色…", small, RGB(246, 237, 221), RGB(59, 47, 50));
+        button(mem, btnUndo, L"撤销", small, RGB(239, 233, 222), RGB(56, 48, 55));
+        button(mem, btnBlank, L"空白模板", small, RGB(239, 233, 222), RGB(56, 48, 55));
+        text(mem, L"瞳孔大小", {450, 578, 536, 604}, small, RGB(56, 48, 58), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        fillRound(mem, sliderTrack, RGB(215, 205, 191));
+        RECT filled = sliderTrack; filled.right = sliderTrack.left + (sliderTrack.right - sliderTrack.left) * (std::clamp(colors.size, kMinPupil, kMaxPupil) - kMinPupil) / (kMaxPupil - kMinPupil);
+        if (filled.right > filled.left + 2) fillRound(mem, filled, RGB(232, 156, 82));
+        int knobX = sliderTrack.left + (sliderTrack.right - sliderTrack.left) * (std::clamp(colors.size, kMinPupil, kMaxPupil) - kMinPupil) / (kMaxPupil - kMinPupil);
+        HBRUSH kb = CreateSolidBrush(RGB(255, 250, 240)); HPEN kp = CreatePen(PS_SOLID, 2, RGB(147, 90, 44)); HGDIOBJ kob = SelectObject(mem, kb), kop = SelectObject(mem, kp);
+        Ellipse(mem, knobX - 8, 583, knobX + 8, 601); SelectObject(mem, kob); SelectObject(mem, kop); DeleteObject(kb); DeleteObject(kp);
+        text(mem, std::to_wstring(colors.size) + L"%", {832, 578, 884, 604}, small, RGB(56, 48, 58), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        button(mem, btnApply, L"应用到小猫并保存", body, RGB(237, 170, 89), RGB(53, 39, 28));
+        button(mem, btnBuiltin, L"恢复内置毛色", body, RGB(231, 226, 217), RGB(56, 48, 55));
+        button(mem, btnClose, L"关闭工坊", body, RGB(231, 226, 217), RGB(56, 48, 55));
+        text(mem, status, {450, 610, 878, 650}, small, RGB(112, 82, 59), DT_LEFT | DT_WORDBREAK);
+        text(mem, L"原版动态造型 · 毛色、花纹、眼白与瞳孔独立上色", {42, 510, 438, 538}, small, RGB(105, 97, 102), DT_LEFT | DT_WORDBREAK);
+        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); DeleteObject(title); DeleteObject(body); DeleteObject(small); EndPaint(hwnd, &ps);
+    }
+    LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_PAINT) { paint(); return 0; }
+        if (msg == WM_TIMER && wp == 1) { double now = nowMs(); animTime += std::clamp((now - lastTick) / 1000.0, 0.0, 0.08); lastTick = now; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (msg == WM_CLOSE) { DestroyWindow(hwnd); return 0; }
+        if (msg == WM_DESTROY) { done = true; return 0; }
+        if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+        if (msg == WM_LBUTTONDOWN) {
+            int x = static_cast<short>(LOWORD(lp)), y = static_cast<short>(HIWORD(lp));
+            for (int i = 0; i < 6; ++i) if (in(tmplRect[i], x, y)) { loadTemplate(i); status = i == 5 ? L"空白模板已就绪，请自由选择花纹和颜色。" : std::wstring(L"已载入「") + tmpl(i).name + L"」，可继续改色。"; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            for (int i = 0; i < 4; ++i) if (in(patternRect[i], x, y)) { remember(); colors.style = i; colors.tmpl = -1; static const wchar_t* tips[4] = {L"已换成纯色，无额外花纹。", L"已换成虎斑，花纹使用花纹色。", L"已换成奶牛斑块。", L"已换成三色拼布，第三色由花纹色自动加深。"}; status = tips[i]; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            for (int i = 0; i < 4; ++i) if (in(regionRect[i], x, y)) { slot = i; static const wchar_t* tips[4] = {L"正在选主毛色。", L"正在选花纹色。", L"正在选眼白/虹膜底色。", L"正在选瞳孔颜色。"}; status = tips[i]; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            for (int i = 0; i < 14; ++i) if (in(swatchRect[i], x, y)) { remember(); activeColor() = palette[i]; colors.tmpl = -1; status = L"颜色已更新，左侧实时预览。"; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (in(btnUpload, x, y)) {
+                wchar_t file[MAX_PATH * 4]{};
+                OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = hwnd; ofn.lpstrFile = file; ofn.nMaxFile = static_cast<DWORD>(std::size(file));
+                ofn.lpstrFilter = L"图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff\0所有文件 (*.*)\0*.*\0\0";
+                ofn.nFilterIndex = 1; ofn.lpstrTitle = L"选择一张图片，自动提取配色与花纹";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+                if (GetOpenFileNameW(&ofn)) {
+                    ImageTheme theme;
+                    if (loadImageThemeFile(file, theme)) {
+                        remember();
+                        colors.fur = theme.fur; colors.pattern = theme.pattern; colors.sclera = theme.sclera; colors.pupil = theme.pupil;
+                        colors.size = theme.size; colors.style = theme.style; colors.tmpl = -1;
+                        static const wchar_t* styleNames[4] = {L"纯色", L"虎斑", L"奶牛斑块", L"三色拼布"};
+                        status = L"已识别：" + std::wstring(styleNames[std::clamp(theme.style, 0, 3)]) + L" · 主色 " + hexColor(theme.fur) +
+                                 L" · 花纹 " + hexColor(theme.pattern) + L"，可微调。";
+                        // Apply immediately so the real animated desktop cat updates
+                        // as soon as an image is recognized. Further manual tweaks
+                        // can still be saved again with the Apply button.
+                        app->customFur = colors.fur; app->customPattern = colors.pattern; app->customEye = colors.sclera; app->customPupil = colors.pupil;
+                        app->customPupilSize = colors.size; app->customPatternStyle = colors.style; app->customTemplate = 0; app->customCatEnabled = true;
+                        app->savePrefs(); app->refreshTaskbarText();
+                    } else {
+                        status = L"无法读取这张图片，请换一张 PNG、JPG、BMP 或 GIF。";
+                    }
+                }
+                InvalidateRect(hwnd, nullptr, FALSE); return 0;
+            }
+            if (in(btnCustom, x, y)) {
+                static COLORREF cust[16]{}; uint32_t cur = activeColor();
+                CHOOSECOLORW cc{}; cc.lStructSize = sizeof(cc); cc.hwndOwner = hwnd; cc.lpCustColors = cust;
+                cc.rgbResult = RGB((cur >> 16) & 255, (cur >> 8) & 255, cur & 255); cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+                if (ChooseColorW(&cc)) { remember(); activeColor() = 0xFF000000u | (static_cast<uint32_t>(GetRValue(cc.rgbResult)) << 16) | (static_cast<uint32_t>(GetGValue(cc.rgbResult)) << 8) | GetBValue(cc.rgbResult); colors.tmpl = -1; status = L"已应用自定义颜色。"; }
+                InvalidateRect(hwnd, nullptr, FALSE); return 0;
+            }
+            if (in(btnUndo, x, y)) { if (!undo.empty()) { colors = undo.back(); undo.pop_back(); status = L"已撤销上一步上色。"; } InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (in(btnBlank, x, y)) { loadTemplate(5); status = L"已使用空白模板重新开始（可撤销）。"; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (in(sliderHit, x, y)) { remember(); sliderDrag = true; SetCapture(hwnd); setPupilFromX(x); status = L"正在调节瞳孔大小。"; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (in(btnApply, x, y)) { app->customFur = colors.fur; app->customPattern = colors.pattern; app->customEye = colors.sclera; app->customPupil = colors.pupil; app->customPupilSize = colors.size; app->customPatternStyle = colors.style; app->customTemplate = std::max(0, colors.tmpl); app->customCatEnabled = true; app->savePrefs(); app->refreshTaskbarText(); status = L"已应用配色与花纹并保存，原版动画照常播放。"; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (in(btnBuiltin, x, y)) { app->customCatEnabled = false; app->savePrefs(); app->refreshTaskbarText(); status = L"已恢复内置毛色，工坊配色仍保留。"; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (in(btnClose, x, y)) { DestroyWindow(hwnd); return 0; }
+        }
+        if (msg == WM_MOUSEMOVE && sliderDrag) { setPupilFromX(static_cast<short>(LOWORD(lp))); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (msg == WM_LBUTTONUP && sliderDrag) { sliderDrag = false; ReleaseCapture(); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+        auto* self = reinterpret_cast<Workshop*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        return self ? self->handle(m, w, l) : DefWindowProcW(h, m, w, l);
+    }
+    int run(App* owner) {
+        app = owner; layout(); colors = {owner->customFur, owner->customPattern, owner->customEye, owner->customPupil, std::clamp(owner->customPupilSize, kMinPupil, kMaxPupil), std::clamp(owner->customPatternStyle, 0, 3), owner->customTemplate};
+        static bool registered = false;
+        if (!registered) {
+            WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = proc; wc.hInstance = owner->hInst; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = nullptr; wc.lpszClassName = L"CatCursorCreativeWorkshop";
+            if (!RegisterClassExW(&wc)) return 0; registered = true;
+        }
+        RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); int ww = 920, wh = 755;
+        hwnd = CreateWindowExW(0, L"CatCursorCreativeWorkshop", L"小猫光标 · 创意工坊（原版上色）", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                               wa.left + ((wa.right - wa.left) - ww) / 2, wa.top + ((wa.bottom - wa.top) - wh) / 2, ww, wh, nullptr, nullptr, owner->hInst, this);
+        if (!hwnd) return 0;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd); SetForegroundWindow(hwnd);
+        lastTick = nowMs(); SetTimer(hwnd, 1, 33, nullptr);
+        MSG msg{}; while (!done) { BOOL r = GetMessageW(&msg, nullptr, 0, 0); if (r <= 0) { if (r == 0) PostQuitMessage(static_cast<int>(msg.wParam)); break; } TranslateMessage(&msg); DispatchMessageW(&msg); }
+        return 0;
+    }
+};
+} // namespace creativeui
+
+void runCreativeWorkshop(App* app) {
+    if (!app) return;
+    Gdiplus::GdiplusStartupInput gdiInput{};
+    ULONG_PTR gdiToken = 0;
+    bool gdiReady = Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr) == Gdiplus::Ok;
+    auto workshop = std::make_unique<creativeui::Workshop>();
+    workshop->run(app);
+    if (gdiReady) Gdiplus::GdiplusShutdown(gdiToken);
+}
 
 // Dedicated lightweight WH_MOUSE_LL thread: never shares the render thread, so mouse input never stutters.
 struct HookThreadInit {
@@ -3685,6 +5935,19 @@ LRESULT CALLBACK mouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
             }
         } else {
             const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+            if (wParam == WM_LBUTTONDOWN) g_app->observedMouseButtons.fetch_or(1u, std::memory_order_acq_rel);
+            else if (wParam == WM_LBUTTONUP) g_app->observedMouseButtons.fetch_and(~1u, std::memory_order_acq_rel);
+            else if (wParam == WM_RBUTTONDOWN) g_app->observedMouseButtons.fetch_or(2u, std::memory_order_acq_rel);
+            else if (wParam == WM_RBUTTONUP) g_app->observedMouseButtons.fetch_and(~2u, std::memory_order_acq_rel);
+            if (wParam == WM_LBUTTONDOWN && g_app->raisingPanelShown.load(std::memory_order_acquire)) {
+                // A fresh left click anywhere is the dashboard's dismiss action.
+                // Never swallow button-up events: capturing them here could leave
+                // Explorer/other apps holding mouse capture and freeze clicks.
+                g_app->raisePanelClickX.store(ms->pt.x, std::memory_order_relaxed);
+                g_app->raisePanelClickY.store(ms->pt.y, std::memory_order_relaxed);
+                g_app->raisePanelDismissRequested.store(true, std::memory_order_release);
+                return CallNextHookEx(nullptr, code, wParam, lParam);
+            }
             int delta = static_cast<short>(HIWORD(ms->mouseData));
             g_app->mouseRing.push({static_cast<UINT>(wParam), ms->pt, delta});
             PostMessageW(g_app->msgHwnd, WM_APP_MOUSE, 0, 0);
@@ -3810,6 +6073,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_app) {
                 bool redrawNow = false;
                 switch (LOWORD(wp)) {
+                    case IDM_CREATIVE_WORKSHOP: runCreativeWorkshop(g_app); redrawNow = true; break;
                     case IDM_COAT_BLACK:  g_app->changeCoat(cat::CatCoat::Black);  redrawNow = true; break;
                     case IDM_COAT_ORANGE: g_app->changeCoat(cat::CatCoat::Orange); redrawNow = true; break;
                     case IDM_COAT_CALICO: g_app->changeCoat(cat::CatCoat::Calico); redrawNow = true; break;
@@ -3825,6 +6089,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDM_SIZE_LARGE:  g_app->sizeVal = 116; g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
                     case IDM_PIN_CAT:     g_app->togglePin(nowMs()); redrawNow = true; break;
                     case IDM_HIDE_CAT:    g_app->toggleHideCat(); redrawNow = true; break;
+                    case IDM_RAISE_TOGGLE: g_app->toggleRaisingMode(nowMs()); break;
                     case IDM_FPS_AUTO:    g_app->fpsCap = 0;    g_app->savePrefs(); break;
                     case IDM_FPS_60:      g_app->fpsCap = 60;   g_app->savePrefs(); break;
                     case IDM_FPS_30:      g_app->fpsCap = 30;   g_app->savePrefs(); break;
@@ -3971,7 +6236,25 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDM_EXIT:        DestroyWindow(hwnd); break;
                     default: {
                         UINT code = LOWORD(wp);
-                        if (code >= IDM_CAT_OPACITY_BASE &&
+                        if (code == IDM_RAISE_BACKUP) {
+                            g_app->backupRaiseProgress();
+                        } else if (code == IDM_RAISE_RESTORE) {
+                            g_app->restoreRaiseProgress();
+                            redrawNow = true;
+                        } else if (code >= IDM_RAISE_ACHIEVEMENT_BASE &&
+                                   code < IDM_RAISE_ACHIEVEMENT_BASE + static_cast<UINT>(std::size(kRaiseAchievements))) {
+                            g_app->claimRaiseAchievement(code - IDM_RAISE_ACHIEVEMENT_BASE);
+                        } else if (code >= IDM_RAISE_DAILY_BASE &&
+                                   code < IDM_RAISE_DAILY_BASE + static_cast<UINT>(std::size(kRaiseDailyTasks))) {
+                            g_app->claimRaiseDailyTask(code - IDM_RAISE_DAILY_BASE);
+                        } else if (code >= IDM_RAISE_PANEL_OPACITY_BASE &&
+                            code < IDM_RAISE_PANEL_OPACITY_BASE + static_cast<UINT>(std::size(kRaisePanelOpacityValues))) {
+                            g_app->setRaisePanelOpacity(kRaisePanelOpacityValues[code - IDM_RAISE_PANEL_OPACITY_BASE]);
+                            redrawNow = true;
+                        } else if (code >= IDM_RAISE_FEED_BASE &&
+                            code < IDM_RAISE_FEED_BASE + static_cast<UINT>(std::size(kRaiseFoods))) {
+                            g_app->feedRaisingCat(static_cast<size_t>(code - IDM_RAISE_FEED_BASE));
+                        } else if (code >= IDM_CAT_OPACITY_BASE &&
                             code < IDM_CAT_OPACITY_BASE + static_cast<UINT>(std::size(kCatOpacityValues))) {
                             g_app->catOpacity = kCatOpacityValues[code - IDM_CAT_OPACITY_BASE];
                             g_app->savePrefs();
@@ -4494,6 +6777,12 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->sleepDelay = 60;
         wApp->sleepCancelled = true;
         wApp->catOpacity = 60;
+        wApp->raisingEnabled = true;
+        wApp->raiseActiveMs = 125000ULL;
+        wApp->raiseLastWallMs = 1798380000123ULL;
+        wApp->raiseSpent = 2ULL;
+        wApp->raiseTotalXp = 108ULL;
+        wApp->raisePanelOpacity = 60;
         wApp->longPressTime = false;
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
@@ -4510,7 +6799,13 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->musicNodEnabled != wApp->musicNodEnabled ||
             rFile->sleepDelay != wApp->sleepDelay ||
             rFile->sleepCancelled != wApp->sleepCancelled ||
-            rFile->catOpacity != wApp->catOpacity) {
+            rFile->catOpacity != wApp->catOpacity ||
+            rFile->raisingEnabled != wApp->raisingEnabled ||
+            rFile->raiseActiveMs != wApp->raiseActiveMs ||
+            rFile->raiseLastWallMs != wApp->raiseLastWallMs ||
+            rFile->raiseSpent != wApp->raiseSpent ||
+            rFile->raiseTotalXp != wApp->raiseTotalXp ||
+            rFile->raisePanelOpacity != wApp->raisePanelOpacity) {
             prefsOk = false;
         }
         DeleteFileW(tmpPref.c_str());
@@ -4527,7 +6822,13 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->musicNodEnabled != wApp->musicNodEnabled ||
             rReg->sleepDelay != wApp->sleepDelay ||
             rReg->sleepCancelled != wApp->sleepCancelled ||
-            rReg->catOpacity != wApp->catOpacity) {
+            rReg->catOpacity != wApp->catOpacity ||
+            rReg->raisingEnabled != wApp->raisingEnabled ||
+            rReg->raiseActiveMs != wApp->raiseActiveMs ||
+            rReg->raiseLastWallMs != wApp->raiseLastWallMs ||
+            rReg->raiseSpent != wApp->raiseSpent ||
+            rReg->raiseTotalXp != wApp->raiseTotalXp ||
+            rReg->raisePanelOpacity != wApp->raisePanelOpacity) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
@@ -4954,6 +7255,167 @@ int runSelfTest(HINSTANCE hInst) {
         DeleteFileW(freshTextPath.c_str());
     }
 
+    bool raisingOk = true;
+    {
+        RaiseProgress p0 = raiseProgressFor(0);
+        if (p0.level != 1 || p0.exp != 0 || p0.need != 50) raisingOk = false;
+        for (int lv = 1; lv < kRaiseMaxLevel; ++lv) {
+            unsigned long long a = raiseNeedForLevel(lv);
+            unsigned long long b = raiseNeedForLevel(lv + 1);
+            if (b != static_cast<unsigned long long>(std::llround(static_cast<double>(a) * 1.15))) raisingOk = false;
+        }
+        RaiseProgress p2 = raiseProgressFor(50);
+        if (p2.level != 2 || p2.exp != 0 || p2.need != raiseNeedForLevel(2)) raisingOk = false;
+        if (raiseProgressFor(49).level != 1 || raiseProgressFor(49).exp != 49) raisingOk = false;
+        if (raiseProgressFor(50 + p2.need).level != 3) raisingOk = false;
+        if (raiseProgressFor(1000000000ULL).level != kRaiseMaxLevel) raisingOk = false;
+        if (std::size(kRaiseFoods) < 8) raisingOk = false;
+        for (size_t i = 0; i < std::size(kRaiseFoods); ++i) {
+            if (i > 0 && (kRaiseFoods[i].price <= kRaiseFoods[i - 1].price ||
+                          kRaiseFoods[i].exp <= kRaiseFoods[i - 1].exp)) raisingOk = false;
+            HBITMAP icon = makeRaiseFoodIconBitmap(static_cast<int>(i));
+            if (!icon) raisingOk = false;
+            else DeleteObject(icon);
+        }
+        {
+            // Version-independent raising progress file must round-trip every
+            // progress field, including the wall anchor used for offline time.
+            std::wstring storePath = getExeDir() + L"\\build\\selftest_raise_progress.ini";
+            CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
+            DeleteFileW(storePath.c_str());
+            auto s = std::make_unique<App>();
+            s->raisingEnabled = true;
+            s->raiseActiveMs = 9876543210ULL;
+            s->raiseLastWallMs = 1798380000123ULL;
+            s->raiseSpent = 17ULL;
+            s->raiseTotalXp = 4321ULL;
+            s->raisePanelOpacity = 40;
+            s->raiseBonusMoney = 123ULL;
+            s->raiseFeedTotal = 77ULL;
+            s->raiseFoodCounts[0] = 5ULL;
+            s->raiseFoodCounts[7] = 11ULL;
+            s->raiseAchievementMask = 0x55ULL;
+            s->raiseDailyDay = 20261228U;
+            s->raiseDailyMask = 3U;
+            s->raiseDailyActiveMs = 456789ULL;
+            s->raiseDailyFeedCount = 4U;
+            if (!s->saveRaiseProgressStore(storePath)) raisingOk = false;
+            auto r = std::make_unique<App>();
+            r->raisingEnabled = false; r->raiseActiveMs = 0; r->raiseLastWallMs = 0;
+            r->raiseSpent = 0; r->raiseTotalXp = 0; r->raisePanelOpacity = 80;
+            if (!r->loadRaiseProgressStore(storePath) ||
+                !r->raisingEnabled || r->raiseActiveMs != s->raiseActiveMs ||
+                r->raiseLastWallMs != s->raiseLastWallMs || r->raiseSpent != s->raiseSpent ||
+                r->raiseTotalXp != s->raiseTotalXp || r->raisePanelOpacity != 40 ||
+                r->raiseBonusMoney != 123ULL || r->raiseFeedTotal != 77ULL ||
+                r->raiseFoodCounts[0] != 5ULL || r->raiseFoodCounts[7] != 11ULL ||
+                r->raiseAchievementMask != 0x55ULL || r->raiseDailyDay != 20261228U ||
+                r->raiseDailyMask != 3U || r->raiseDailyActiveMs != 456789ULL ||
+                r->raiseDailyFeedCount != 4U) raisingOk = false;
+            // Turning the mode off is also durable: time must not resume after restart.
+            s->raisingEnabled = false;
+            s->raiseLastWallMs = 0;
+            if (!s->saveRaiseProgressStore(storePath)) raisingOk = false;
+            auto r2 = std::make_unique<App>();
+            r2->raisingEnabled = true;
+            if (!r2->loadRaiseProgressStore(storePath) || r2->raisingEnabled) raisingOk = false;
+            DeleteFileW(storePath.c_str());
+        }
+
+        app.raisingEnabled = true;
+        app.raiseLastWallMs = 0; app.raiseSavedWallMs = 0;
+        app.raiseSpent = 0; app.raiseTotalXp = 0;
+        app.raiseActiveMs = 600000ULL; // 10 yuan earned
+        if (app.raiseEarnedMoney() != 10 || app.raiseBalance() != 10) raisingOk = false;
+        app.feedRaisingCat(2); // 猫粮: -10元, +15 exp
+        if (app.raiseSpent != 10 || app.raiseTotalXp != 15 || app.raiseBalance() != 0) raisingOk = false;
+        app.feedRaisingCat(1); // insufficient money: no change
+        if (app.raiseSpent != 10 || app.raiseTotalXp != 15) raisingOk = false;
+        app.raiseActiveMs = 1080000ULL; // 18 yuan earned, 8 available after spending
+        app.feedRaisingCat(1); // 猫条: -8元, +10 exp
+        if (app.raiseSpent != 18 || app.raiseTotalXp != 25 || app.raiseBalance() != 0) raisingOk = false;
+        app.raiseActiveMs = 1380000ULL; // 23 yuan earned, 5 available
+        app.feedRaisingCat(0); // 小鱼干: -5元, +5 exp
+        if (app.raiseSpent != 23 || app.raiseTotalXp != 30 || app.raiseBalance() != 0) raisingOk = false;
+        app.raiseActiveMs = 1800000ULL; app.raiseSpent = 0; app.raiseTotalXp = 0; // 30 yuan
+        app.feedRaisingCat(5); // 三文鱼: -30元, +60 exp
+        if (app.raiseSpent != 30 || app.raiseTotalXp != 60 || app.raiseBalance() != 0) raisingOk = false;
+        // Daily goals, achievements, bonus money and food codex counters.
+        if (app.raiseFeedTotal != 4 || app.raiseFoodCounts[2] != 1 || app.raiseFoodCounts[1] != 1 ||
+            app.raiseFoodCounts[0] != 1 || app.raiseFoodCounts[5] != 1 || app.raiseDailyFeedCount < 4)
+            raisingOk = false;
+        app.claimRaiseDailyTask(0); // +5
+        app.claimRaiseDailyTask(1); // +15
+        app.claimRaiseDailyTask(0); // duplicate claim must not pay again
+        if (app.raiseBonusMoney != 20 || app.raiseBalance() != 20) raisingOk = false;
+        app.claimRaiseAchievement(0); // first feeding: +10
+        app.claimRaiseAchievement(0); // duplicate claim must not pay again
+        if (app.raiseBonusMoney != 30 || (app.raiseAchievementMask & 1ULL) == 0) raisingOk = false;
+        if (std::wstring(raiseTitleFor(1)) != L"初来乍到" || std::wstring(raiseTitleFor(10)) != L"猫语初学者" ||
+            std::wstring(raiseTitleFor(80)) != L"传说级猫友") raisingOk = false;
+
+        app.longPressTime = false;
+        app.raisingEnabled = false;
+        app.hideTimeBubble();
+        app.updateRaisePanelGesture(t, 1); // disabled: even holding left does nothing
+        if (app.raisingPanelShown || app.timeTipWin.visible()) raisingOk = false;
+        app.raisingEnabled = true;
+        app.raiseLastWallMs = app.raiseWallNowMs(); app.raiseSavedWallMs = app.raiseLastWallMs;
+        app.raiseHoldArmed = false; app.raisingPanelShown.store(false); app.raisePanelDismissRequested.store(false);
+        app.updateRaisePanelGesture(t, 2); // right button alone is not the opening gesture
+        if (app.raisingPanelShown) raisingOk = false;
+        app.updateRaisePanelGesture(t, 1); // left button just went down
+        if (app.raisingPanelShown) raisingOk = false;
+        app.updateRaisePanelGesture(t + kLongPressMs - 1.0, 1); // below threshold
+        if (app.raisingPanelShown) raisingOk = false;
+        app.updateRaisePanelGesture(t + kLongPressMs, 1); // left button held long enough
+        if (!app.raisingPanelShown.load() || !app.timeTipWin.visible()) raisingOk = false;
+        if (app.raisePanelBase.empty() || !app.raisePanelBaseW || !app.raisePanelBaseH) raisingOk = false;
+        if (!app.raiseFeedLayoutValid || app.raiseFeedRects[0].right <= app.raiseFeedRects[0].left ||
+            app.raiseFeedRects[7].right <= app.raiseFeedRects[0].left) raisingOk = false;
+        {
+            // A click inside a pixel food button feeds without dismissing the panel.
+            unsigned long long xpBefore = app.raiseTotalXp, fedBefore = app.raiseFeedTotal;
+            long bx = (app.raiseFeedRects[0].left + app.raiseFeedRects[0].right) / 2;
+            long by = (app.raiseFeedRects[0].top + app.raiseFeedRects[0].bottom) / 2;
+            app.raisePanelClickX.store(bx, std::memory_order_relaxed);
+            app.raisePanelClickY.store(by, std::memory_order_relaxed);
+            app.raisePanelDismissRequested.store(true, std::memory_order_release);
+            app.updateRaisePanelGesture(t + kLongPressMs + 30.0, 1);
+            if (!app.raisingPanelShown.load() || app.raiseTotalXp <= xpBefore ||
+                app.raiseFeedTotal != fedBefore + 1 || app.raiseToastText.empty()) raisingOk = false;
+            for (int icon = 0; icon < static_cast<int>(std::size(kRaiseAchievements)); ++icon) {
+                HBITMAP badge = makeRaiseAchievementIconBitmap(icon);
+                if (!badge) raisingOk = false; else DeleteObject(badge);
+            }
+        }
+        const int fixedX = app.raisePanelX, fixedY = app.raisePanelY;
+        const std::vector<uint32_t> fixedBase = app.raisePanelBase;
+        app.updateRaisePanelGesture(t + kLongPressMs + 500.0, 1); // still holding: remains open, same position
+        if (!app.raisingPanelShown.load() || app.raisePanelX != fixedX || app.raisePanelY != fixedY) raisingOk = false;
+        app.raiseActiveMs += 5000ULL; // force a live displayed-second change
+        app.updateRaisePanelGesture(t + kLongPressMs + 800.0, 0); // opening left button released: stays open
+        if (!app.raisingPanelShown.load() || !app.timeTipWin.visible()) raisingOk = false;
+        if (app.raisePanelX != fixedX || app.raisePanelY != fixedY) raisingOk = false;
+        if (app.raisePanelBase != fixedBase) raisingOk = false; // cached background untouched by text repaint
+        app.updateRaisePanelGesture(t + kLongPressMs + 1000.0, 1); // fresh left click anywhere dismisses
+        if (app.raisingPanelShown.load() || app.timeTipWin.visible()) raisingOk = false;
+        // Re-open and simulate the mouse-hook path: the dismissing click must not be a release-swallow mask.
+        app.raiseHoldArmed = false;
+        app.updateRaisePanelGesture(t + 2000.0, 1);
+        app.updateRaisePanelGesture(t + 2000.0 + kLongPressMs, 1);
+        if (!app.raisingPanelShown.load()) raisingOk = false;
+        app.raisePanelDismissRequested.store(true);
+        app.updateRaisePanelGesture(t + 3000.0, 0); // hook saw the fresh left-down; buttons are up now
+        if (app.raisingPanelShown.load() || app.timeTipWin.visible()) raisingOk = false;
+        app.raisingEnabled = false;
+        app.hideTimeBubble();
+        app.raiseHoldArmed = false;
+        if (app.timeTipWin.visible() || app.raisingPanelShown.load()) raisingOk = false;
+        app.raiseActiveMs = 0; app.raiseLastWallMs = 0; app.raiseSavedWallMs = 0;
+        app.raiseSpent = 0; app.raiseTotalXp = 0;
+    }
+
     bool hideCatOk = true;
     {
         app.renderFrame(t);
@@ -4968,6 +7430,91 @@ int runSelfTest(HINSTANCE hInst) {
         app.renderFrame(t);
         t += 16.0;
         if (!app.catWin.visible()) hideCatOk = false;
+    }
+
+    bool workshopOk = true;
+    {
+        bool savedEnabled = app.customCatEnabled;
+        uint32_t savedFur = app.customFur, savedPattern = app.customPattern, savedEye = app.customEye, savedPupil = app.customPupil;
+        int savedSize = app.customPupilSize, savedStyle = app.customPatternStyle;
+        app.customFur = 0xFF22AA66u; app.customPattern = 0xFFFF66CCu; app.customEye = 0xFF44DDFFu; app.customCatEnabled = true;
+        app.customPupil = 0xFFFFAA00u; app.customPupilSize = 55; app.customPatternStyle = 1;
+        app.renderFrame(t); t += 16.0;
+        size_t painted = 0;
+        int cw = app.catWin.width(), ch = app.catWin.height();
+        if (cw > 0 && ch > 0 && app.catWin.bits()) {
+            const uint32_t* bits = app.catWin.bits();
+            for (int i = 0; i < cw * ch; ++i) if (bits[i] == 0xFF22AA66u) ++painted;
+        }
+        size_t patterned = 0;
+        if (cw > 0 && ch > 0 && app.catWin.bits()) {
+            const uint32_t* bits = app.catWin.bits();
+            for (int i = 0; i < cw * ch; ++i) if (bits[i] == 0xFFFF66CCu) ++patterned;
+        }
+        if (painted < 1000 || patterned < 20) workshopOk = false;
+        // Deterministic open-eyed Idle frame: verify independent sclera/pupil
+        // colors and that the pupil-size slider changes the rendered coverage.
+        auto eyeRig = std::make_unique<cat::CatRig>();
+        cat::Canvas2D eyeCanvas; eyeCanvas.resize(240, 240, nullptr);
+        cat::CatPose eyePose = cat::CatClips::instance().eval(cat::ClipId::Idle, 0.0, -22.0 * cat::DEG);
+        size_t scleraSmall = 0, scleraLarge = 0, pupilSmall = 0, pupilLarge = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            eyeCanvas.resetState(); eyeCanvas.clear();
+            cat::CatRig::DrawOpts eo; eo.x = 120; eo.y = 130; eo.scale = 1.2; eo.coat = cat::CatCoat::Orange;
+            eo.customColors = true; eo.customFur = cat::RGBA::fromHex(0x22AA66u); eo.customPattern = cat::RGBA::fromHex(0xC45E1Au);
+            eo.customAccent = eo.customPattern; eo.customEye = cat::RGBA::fromHex(0x44DDFFu); eo.customPupil = cat::RGBA::fromHex(0xFFAA00u);
+            eo.customPupilScale = pass == 0 ? 0.15 : 0.95; eo.customPatternStyle = 0;
+            eyeRig->draw(eyeCanvas, eyePose, eo);
+            size_t sc = 0, pu = 0;
+            for (int i = 0; i < 240 * 240; ++i) { uint32_t v = eyeCanvas.pixels()[i]; if (v == 0xFF44DDFFu) ++sc; if (v == 0xFFFFAA00u) ++pu; }
+            if (pass == 0) { scleraSmall = sc; pupilSmall = pu; } else { scleraLarge = sc; pupilLarge = pu; }
+        }
+        if (scleraSmall == 0 || scleraLarge == 0 || pupilLarge == 0 ||
+            scleraSmall <= scleraLarge || pupilSmall >= pupilLarge) workshopOk = false;
+        for (int style = 0; style < 4; ++style) {
+            app.customPatternStyle = style;
+            app.renderFrame(t); t += 16.0;
+            size_t solid = 0, patternPx = 0;
+            if (cw > 0 && ch > 0 && app.catWin.bits()) {
+                const uint32_t* bits = app.catWin.bits();
+                for (int i = 0; i < cw * ch; ++i) { if (bits[i] == 0xFF22AA66u) ++solid; if (bits[i] == 0xFFFF66CCu) ++patternPx; }
+            }
+            if (solid + patternPx < 500 || (style >= 1 && patternPx < 20)) workshopOk = false;
+        }
+        app.customCatEnabled = false;
+        app.renderFrame(t); t += 16.0;
+        size_t leftover = 0;
+        if (cw > 0 && ch > 0 && app.catWin.bits()) {
+            const uint32_t* bits = app.catWin.bits();
+            for (int i = 0; i < cw * ch; ++i) if (bits[i] == 0xFF22AA66u) ++leftover;
+        }
+        if (leftover > painted / 10) workshopOk = false;
+        app.customFur = savedFur; app.customPattern = savedPattern; app.customEye = savedEye; app.customPupil = savedPupil;
+        app.customPupilSize = savedSize; app.customPatternStyle = savedStyle; app.customCatEnabled = savedEnabled;
+        app.renderFrame(t); t += 16.0;
+    }
+
+    bool imageRecogOk = true;
+    {
+        auto makeImg = [](int kind) {
+            std::vector<uint32_t> p(96 * 96, 0);
+            for (int y = 0; y < 96; ++y) for (int x = 0; x < 96; ++x) {
+                double dx = (x - 48.0) / 41.0, dy = (y - 48.0) / 43.0;
+                if (dx * dx + dy * dy > 1.0) continue;
+                uint32_t c = 0xFF3399CCu;
+                if (kind == 1) c = ((x / 8) % 2 == 0) ? 0xFFF4A24Bu : 0xFF5C3A24u;
+                if (kind == 2) c = ((x - 37) * (x - 37) + (y - 48) * (y - 48) < 22 * 22 || (x - 65) * (x - 65) + (y - 26) * (y - 26) < 12 * 12) ? 0xFF35434Fu : 0xFFF5EDE0u;
+                if (kind == 3) c = x < 38 ? 0xFFF5EDE0u : (y < 55 ? 0xFFF4A24Bu : 0xFF3B3440u);
+                p[y * 96 + x] = c;
+            }
+            return p;
+        };
+        creativeui::ImageTheme theme;
+        if (!creativeui::analyzeImageTheme(makeImg(0), 96, 96, theme) || theme.style != 0 || creativeui::colorDistance(theme.fur, 0xFF3399CCu) > 8.0) imageRecogOk = false;
+        if (!creativeui::analyzeImageTheme(makeImg(1), 96, 96, theme) || theme.style != 1 || creativeui::colorDistance(theme.pattern, 0xFF5C3A24u) > 8.0) imageRecogOk = false;
+        if (!creativeui::analyzeImageTheme(makeImg(2), 96, 96, theme) || theme.style != 2 || creativeui::colorDistance(theme.pattern, 0xFF35434Fu) > 8.0) imageRecogOk = false;
+        if (!creativeui::analyzeImageTheme(makeImg(3), 96, 96, theme) || theme.style != 3) imageRecogOk = false;
+        std::vector<uint32_t> empty(16, 0); if (creativeui::analyzeImageTheme(empty, 4, 4, theme)) imageRecogOk = false;
     }
 
     PROCESS_MEMORY_COUNTERS_EX pmc{};
@@ -4997,6 +7544,9 @@ int runSelfTest(HINSTANCE hInst) {
         << " fonts_ok=" << (fontsOk ? "true" : "false")
         << " fonts_loaded=" << loadedBundledFonts
         << " taskbar_text_ok=" << (taskbarTextOk ? "true" : "false")
+        << " raising_ok=" << (raisingOk ? "true" : "false")
+        << " workshop_ok=" << (workshopOk ? "true" : "false")
+        << " image_recog_ok=" << (imageRecogOk ? "true" : "false")
         << " hide_cat_ok=" << (hideCatOk ? "true" : "false")
         << " dizzy_ok=" << (dizzyOk ? "true" : "false")
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
@@ -5007,7 +7557,7 @@ int runSelfTest(HINSTANCE hInst) {
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
         !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !pinOk || !timeOk ||
-        !fontsOk || !taskbarTextOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
+        !fontsOk || !taskbarTextOk || !raisingOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
         !musicNodOk || !sleepControlOk || !newMotionOk) return 3;
     return 0;
 }
@@ -5290,6 +7840,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
 
     // Clean teardown & restore cursor
+    app.updateRaiseClock(true);
     app.closing = true;
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
     if (app.taskbarTextReady) {

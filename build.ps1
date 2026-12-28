@@ -25,7 +25,7 @@ if errorlevel 1 exit /b 1
 cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNDEBUG ^
   /Fo"$buildDir\main.obj" /Fe"$projDir\CatCursor.exe" ^
   "$projDir\src\main.cpp" "$buildDir\resource.res" ^
-  /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF /MANIFEST:NO
+  /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF /MANIFEST:NO gdiplus.lib
 "@ | Set-Content -Path $bat -Encoding ASCII
 
     cmd /c "`"$bat`""
@@ -59,7 +59,7 @@ cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICOD
       -I (Join-Path $projDir "src") (Join-Path $projDir "src\main.cpp") $res `
       -B $gccPrefix `
       -o (Join-Path $projDir "CatCursor.exe") `
-      -luser32 -lgdi32 -lshell32 -lpsapi -ladvapi32 -ldwmapi -lole32 -luuid -luxtheme -lcomdlg32 `
+      -luser32 -lgdi32 -lshell32 -lpsapi -ladvapi32 -ldwmapi -lole32 -luuid -luxtheme -lcomdlg32 -lgdiplus `
       -static -static-libgcc -static-libstdc++ -s
     if ($LASTEXITCODE -ne 0) { throw "MinGW build failed with exit code $LASTEXITCODE" }
 }
