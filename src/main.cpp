@@ -90,6 +90,9 @@ constexpr UINT IDM_MUSIC_NOD         = 1059;
 constexpr UINT IDM_COAT_LUOXIAOHEI   = 1060;
 constexpr UINT IDM_COAT_COW          = 1062;
 constexpr UINT IDM_CREATIVE_WORKSHOP = 1065;
+constexpr UINT IDM_AUTO_HIDE_TEXT_INPUT = 1066;
+constexpr UINT IDM_TEXT_INPUT_TRANSLUCENT = 1067;
+constexpr UINT IDM_TEXT_INPUT_FULL_HIDE = 1068;
 constexpr UINT IDM_TASKBAR_TEXT_VISIBLE       = 1160;
 constexpr UINT IDM_TASKBAR_TEXT_LOCKED        = 1161;
 constexpr UINT IDM_TASKBAR_TEXT_EDIT          = 1162;
@@ -562,6 +565,7 @@ enum class YarnMode : int {
 };
 
 constexpr UINT_PTR IDT_FULLSCREEN_CHECK = 1;
+constexpr UINT_PTR IDT_TYPING_POLL = 2;
 constexpr double kLongPressMs = 600.0;
 constexpr double kTimeBubbleLingerMs = 1800.0;
 
@@ -2422,6 +2426,14 @@ struct App {
     // "隐藏小猫": hide only the cat sprite (and play objects); the custom
     // cursor, tray menu and custom taskbar text stay active.
     bool hideCat = false;
+    bool autoHideTextInput = true; // hide only while pointer is I-beam / focused control has text caret
+    bool textInputHidden = false;
+    int textInputHideMode = 0; // 0 = semi-transparent (30%), 1 = completely hidden
+    double textInputClearAtMs = 0.0;
+    double nextTextInputProbeMs = 0.0;
+    std::atomic<unsigned long long> lastTextKeyTickMs{0}; // timestamp only; no key content is recorded
+    unsigned long long lastTypingWakeTick = 0;
+    std::atomic<unsigned long long> lastMouseActivityTickMs{0}; // set by global mouse hook; distinguishes mouse from keyboard idle input
     bool musicNodEnabled = false;
     musicnod::MusicNod musicNod;
     int sleepDelay = 5; // seconds from pointer stillness until Sleep
@@ -2600,6 +2612,14 @@ struct App {
         if (f >> panelOpacitySetting && isRaisePanelOpacityOption(panelOpacitySetting)) {
             raisePanelOpacity = panelOpacitySetting;
         }
+        int autoHideTextSetting = 1;
+        if (f >> autoHideTextSetting && (autoHideTextSetting == 0 || autoHideTextSetting == 1)) {
+            autoHideTextInput = autoHideTextSetting != 0;
+        }
+        int textHideModeSetting = 0;
+        if (f >> textHideModeSetting && (textHideModeSetting == 0 || textHideModeSetting == 1)) {
+            textInputHideMode = textHideModeSetting;
+        }
         return true;
     }
 
@@ -2623,7 +2643,9 @@ struct App {
           << (raisingEnabled ? 1 : 0) << "\n"
           << raiseActiveMs << "\n" << raiseLastWallMs << "\n"
           << raiseSpent << "\n" << raiseTotalXp << "\n"
-          << raisePanelOpacity << "\n";
+          << raisePanelOpacity << "\n"
+          << (autoHideTextInput ? 1 : 0) << "\n"
+          << textInputHideMode << "\n";
         f.flush();
         return f.good();
     }
@@ -2659,6 +2681,8 @@ struct App {
         if (readDword(L"HideFromCapture", v) && v <= 1) { hideFromCapture = (v != 0); anyLoaded = true; }
         if (readDword(L"Pinned", v) && v <= 1) { pinned = (v != 0); anyLoaded = true; }
         if (readDword(L"HideCat", v) && v <= 1) { hideCat = (v != 0); anyLoaded = true; }
+        if (readDword(L"AutoHideTextInput", v) && v <= 1) { autoHideTextInput = (v != 0); anyLoaded = true; }
+        if (readDword(L"TextInputHideMode", v) && v <= 1) { textInputHideMode = static_cast<int>(v); anyLoaded = true; }
         if (readDword(L"CursorDistance", v) && isCursorDistanceOption(static_cast<int>(v))) {
             cursorDistance = static_cast<int>(v);
             anyLoaded = true;
@@ -2723,6 +2747,8 @@ struct App {
         writeDword(L"HideFromCapture", hideFromCapture ? 1u : 0u);
         writeDword(L"Pinned", pinned ? 1u : 0u);
         writeDword(L"HideCat", hideCat ? 1u : 0u);
+        writeDword(L"AutoHideTextInput", autoHideTextInput ? 1u : 0u);
+        writeDword(L"TextInputHideMode", static_cast<DWORD>(textInputHideMode));
         writeDword(L"CursorDistance", static_cast<DWORD>(cursorDistance));
         writeDword(L"MusicNod", musicNodEnabled ? 1u : 0u);
         writeDword(L"SleepDelay", static_cast<DWORD>(sleepDelay));
@@ -3277,6 +3303,14 @@ struct App {
         AppendMenuW(companionMenu, MF_SEPARATOR, 0, nullptr);
         addChoiceTo(companionMenu, IDM_PIN_CAT, L"固定小猫", pinned);
         addChoiceTo(companionMenu, IDM_HIDE_CAT, L"隐藏小猫", hideCat);
+        HMENU textInputHideMenu = CreatePopupMenu();
+        if (textInputHideMenu) {
+            addChoiceTo(textInputHideMenu, IDM_AUTO_HIDE_TEXT_INPUT, L"启用自动隐藏", autoHideTextInput);
+            AppendMenuW(textInputHideMenu, MF_SEPARATOR, 0, nullptr);
+            addChoiceTo(textInputHideMenu, IDM_TEXT_INPUT_TRANSLUCENT, L"半透明（30%）", textInputHideMode == 0);
+            addChoiceTo(textInputHideMenu, IDM_TEXT_INPUT_FULL_HIDE, L"完全隐藏", textInputHideMode == 1);
+            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(textInputHideMenu), L"文本输入时自动隐藏");
+        }
         HMENU curMenu = CreatePopupMenu();
         if (curMenu) {
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::LegacyPack      ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_LEGACY,        L"原来的红点指针 (1.5.4.4)");
@@ -3730,7 +3764,7 @@ struct App {
         if (!isCursorDistanceOption(distance)) return;
         cursorDistance = distance;
         savePrefs();
-        if (!pinned && !hideCat && !suspended) {
+        if (!pinned && !isCatInteractionSuppressed() && !suspended) {
             POINT pt{};
             if (GetCursorPos(&pt)) {
                 hasPrevPt = false; // force re-feeding the pointer with the new offset
@@ -3856,7 +3890,7 @@ struct App {
     }
 
     void handleMouseEvents(double now) {
-        if (hideCat) {
+        if (isCatInteractionSuppressed()) {
             mouseRing.clear();
             return;
         }
@@ -4577,7 +4611,7 @@ struct App {
 
     void pollPointer(POINT pt, double now) {
         updateTimeBubbleExpiry(now);
-        if (hideCat) {
+        if (isCatInteractionSuppressed()) {
             // Keep the custom cursor responsive while the cat itself is hidden,
             // but do not start any cat, yarn or pin interaction.
             timePressCandidate = false;
@@ -4754,6 +4788,7 @@ struct App {
 
     void renderFrame(double now) {
         updateRaiseClock();
+        updateTextInputAutoHide(now);
         updateRaisePanelGesture(now);
         updateTimeBubbleExpiry(now);
         if (suspended || closing || !ctrl) return;
@@ -4789,7 +4824,7 @@ struct App {
             updateWandBend(p.hotX, p.hotY, dt, now);
         }
 
-        if (hideCat) {
+        if (isCatHiddenForDisplay()) {
             // Keep the custom cursor and controller alive, but show no cat or
             // play-object windows and skip all drawing while hidden.
             catWin.hide(true);
@@ -4882,6 +4917,11 @@ struct App {
         ctx.restore();
 
         int layerAlpha = static_cast<int>(std::lround(std::clamp(catOpacity, 10, 100) * 2.55));
+        if (textInputHidden && textInputHideMode == 0) {
+            // Text-input semi-transparent mode: a quiet 30% ghost that leaves
+            // typed text readable while keeping the cat softly visible.
+            layerAlpha = std::min(layerAlpha, static_cast<int>(std::lround(255.0 * 0.30)));
+        }
         catWin.present(physX, physY, static_cast<uint8_t>(layerAlpha));
         lastCatAnchorPhysX = static_cast<double>(monRect.left) + drawX * dpiScale;
         lastCatAnchorPhysY = static_cast<double>(monRect.top) + drawY * dpiScale;
@@ -5052,6 +5092,138 @@ struct App {
         syncActiveState();
     }
 
+    bool isCatInteractionSuppressed() const { return hideCat || textInputHidden; }
+    bool isCatHiddenForDisplay() const { return hideCat || (textInputHidden && textInputHideMode == 1); }
+
+    void setTextInputHidden(bool shouldHide, double now) {
+        if (textInputHidden == shouldHide) return;
+        textInputHidden = shouldHide;
+        textInputClearAtMs = 0.0;
+        if (shouldHide) {
+            // Transient, automatic hide: mirrors manual hide cleanup but keeps
+            // the user's "隐藏小猫" preference untouched.
+            timePressCandidate = false;
+            hideTimeBubble();
+            hasOrigin = false;
+            dragOriginIsFileArea = dragOriginIsResizeBorder = suppressYarnThisDrag = false;
+            pinDragging = false;
+            pinWaitRelease = false;
+            cancelYarnImmediately();
+            mouseRing.clear();
+            musicNod.suspend();
+            yarnWin.hide(true);
+            if (textInputHideMode == 1) {
+                catWin.hide(true);
+                sharedScratch.release();
+            } else if (!hideCat) {
+                updateSpriteSizes();
+            }
+            inLowPowerTier.store(false, std::memory_order_relaxed);
+            wakeSignaled.store(false, std::memory_order_relaxed);
+        } else {
+            hasPrevPt = false;
+            updateSpriteSizes();
+            lastMoveMs = now;
+        }
+    }
+
+    bool textInputModeActive() const {
+        // 1) Recent text-producing keyboard activity. This works even in apps
+        //    (games, Electron, custom-drawn editors, remote desktops) that do
+        //    not expose a Win32 caret or the standard I-beam cursor slot.
+        //    Only a timestamp is kept, never the typed characters.
+        unsigned long long lastKey = lastTextKeyTickMs.load(std::memory_order_acquire);
+        unsigned long long tick = GetTickCount64();
+        if (lastKey != 0 && tick >= lastKey && tick - lastKey <= 1400ULL) return true;
+        // 2) Foreground control owns a Win32 text caret (covers typing anywhere,
+        //    including when our themed wand / laser cursor is currently drawn).
+        HWND fg = GetForegroundWindow();
+        if (fg) {
+            DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+            GUITHREADINFO gti{}; gti.cbSize = sizeof(gti);
+            // Some UI toolkits report a dummy 1x1 caret at (0,0) for every
+            // focused window (labels included). Require a real caret rectangle
+            // so we do not dim the cat in non-text windows.
+            if (tid && GetGUIThreadInfo(tid, &gti) && gti.hwndCaret &&
+                gti.rcCaret.right > gti.rcCaret.left && gti.rcCaret.bottom > gti.rcCaret.top &&
+                (gti.rcCaret.right > 1 || gti.rcCaret.bottom > 1)) return true;
+        }
+        // 3) The pointer itself is over a text field and Windows selected the
+        //    I-beam cursor slot (works even without keyboard focus, e.g. read-only text).
+        return cat::LaserCursor::isTextCursorShown();
+    }
+
+    void updateTextInputAutoHide(double now) {
+        if (selfTest) return;
+        if (!autoHideTextInput) {
+            if (textInputHidden) setTextInputHidden(false, now);
+            return;
+        }
+        if (now < nextTextInputProbeMs) return;
+        nextTextInputProbeMs = now + 80.0;
+        bool active = textInputModeActive();
+        if (active) {
+            textInputClearAtMs = 0.0;
+            if (!textInputHidden) setTextInputHidden(true, now);
+        } else if (textInputHidden) {
+            if (textInputClearAtMs == 0.0) textInputClearAtMs = now + 160.0;
+            else if (now >= textInputClearAtMs) setTextInputHidden(false, now);
+        }
+    }
+
+    void toggleAutoHideTextInput() {
+        if (selfTest) return;
+        autoHideTextInput = !autoHideTextInput;
+        nextTextInputProbeMs = 0.0;
+        if (!autoHideTextInput) setTextInputHidden(false, nowMs());
+        lastTextKeyTickMs.store(0, std::memory_order_release);
+        savePrefs();
+    }
+
+    // Runs on the GUI message-pumping thread about every 10 ms. GetLastInputInfo
+    // reports the most recent keyboard OR mouse input globally; our mouse hook
+    // records every mouse event separately. Therefore a last-input timestamp
+    // newer than the last mouse event means the user just typed a key. This
+    // needs no keyboard hook, captures short key taps, and works in every app
+    // (including games / Electron / remote desktops). Only a timestamp is kept.
+    void pollTypingActivity() {
+        if (selfTest || suspended || hideCat || !autoHideTextInput) return;
+        LASTINPUTINFO li{}; li.cbSize = sizeof(li);
+        if (!GetLastInputInfo(&li)) return;
+        ULONGLONG now64 = GetTickCount64();
+        DWORD age = GetTickCount() - li.dwTime; // unsigned wrap-safe
+        if (age > 60000u) return;
+        ULONGLONG inputTick = now64 - age;
+        ULONGLONG mouseTick = lastMouseActivityTickMs.load(std::memory_order_relaxed);
+        if (inputTick <= mouseTick + 1ULL) return;
+        ULONGLONG previous = lastTextKeyTickMs.load(std::memory_order_relaxed);
+        if (inputTick <= previous) return;
+        lastTextKeyTickMs.store(inputTick, std::memory_order_release);
+        if (inputTick - lastTypingWakeTick >= 100ULL || inputTick < lastTypingWakeTick) {
+            lastTypingWakeTick = inputTick;
+            PostMessageW(msgHwnd, WM_APP_WAKE, 0, 0);
+        }
+    }
+
+    void setTextInputHideMode(int mode) {
+        mode = std::clamp(mode, 0, 1);
+        if (textInputHideMode == mode) return;
+        textInputHideMode = mode;
+        nextTextInputProbeMs = 0.0;
+        if (textInputHidden) {
+            if (mode == 1) {
+                catWin.hide(true);
+                yarnWin.hide(true);
+                sharedScratch.release();
+            } else if (!hideCat) {
+                hasPrevPt = false;
+                updateSpriteSizes();
+                lastMoveMs = nowMs();
+            }
+        }
+        if (!selfTest) savePrefs();
+    }
+
     // Hide/show only the cat sprite. Unlike "pause and restore system pointer",
     // this leaves the custom cursor, tray UI, taskbar text and records running.
     void toggleHideCat() {
@@ -5121,6 +5293,7 @@ struct App {
         int targetHz = (tier == 2) ? std::min(15, activeHz)
                      : (tier == 1) ? std::min(30, activeHz)
                                    : activeHz;
+        if (textInputHidden && textInputHideMode == 1) targetHz = std::min(targetHz, 30);
         // Panel fade-in is a short, high-priority visual animation: run its
         // ticks at the display's full refresh rate, not the low idle cadence
         // and not the user's normal animation/FPS cap. Normal cadence resumes
@@ -5926,6 +6099,7 @@ struct HookThreadInit {
 
 LRESULT CALLBACK mouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code >= 0 && g_app && g_app->hookActive.load(std::memory_order_acquire)) {
+        g_app->lastMouseActivityTickMs.store(GetTickCount64(), std::memory_order_relaxed);
         if (wParam == WM_MOUSEMOVE) {
             if (!g_app->pinMoveWakeMuted.load(std::memory_order_relaxed) &&
                 g_app->inLowPowerTier.load(std::memory_order_relaxed)) {
@@ -5997,6 +6171,7 @@ bool App::installMouseHook() {
         uninstallMouseHook();
         return false;
     }
+    lastMouseActivityTickMs.store(GetTickCount64(), std::memory_order_relaxed);
     return true;
 }
 
@@ -6067,6 +6242,8 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_app && wp == IDT_FULLSCREEN_CHECK) {
                 g_app->checkFullscreen();
                 g_app->refreshTaskbarText();
+            } else if (g_app && wp == IDT_TYPING_POLL) {
+                g_app->pollTypingActivity();
             }
             return 0;
         case WM_COMMAND:
@@ -6089,6 +6266,9 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDM_SIZE_LARGE:  g_app->sizeVal = 116; g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
                     case IDM_PIN_CAT:     g_app->togglePin(nowMs()); redrawNow = true; break;
                     case IDM_HIDE_CAT:    g_app->toggleHideCat(); redrawNow = true; break;
+                    case IDM_AUTO_HIDE_TEXT_INPUT: g_app->toggleAutoHideTextInput(); redrawNow = true; break;
+                    case IDM_TEXT_INPUT_TRANSLUCENT: g_app->setTextInputHideMode(0); redrawNow = true; break;
+                    case IDM_TEXT_INPUT_FULL_HIDE: g_app->setTextInputHideMode(1); redrawNow = true; break;
                     case IDM_RAISE_TOGGLE: g_app->toggleRaisingMode(nowMs()); break;
                     case IDM_FPS_AUTO:    g_app->fpsCap = 0;    g_app->savePrefs(); break;
                     case IDM_FPS_60:      g_app->fpsCap = 60;   g_app->savePrefs(); break;
@@ -6773,6 +6953,8 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->hideFromCapture = true;
         wApp->pinned = true;
         wApp->hideCat = true;
+        wApp->autoHideTextInput = false;
+        wApp->textInputHideMode = 1;
         wApp->musicNodEnabled = true;
         wApp->sleepDelay = 60;
         wApp->sleepCancelled = true;
@@ -6794,6 +6976,8 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->cursorStyle != wApp->cursorStyle || rFile->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture ||
             rFile->pinned != wApp->pinned || rFile->hideCat != wApp->hideCat ||
+            rFile->autoHideTextInput != wApp->autoHideTextInput ||
+            rFile->textInputHideMode != wApp->textInputHideMode ||
             rFile->longPressTime != wApp->longPressTime ||
             rFile->cursorDistance != wApp->cursorDistance ||
             rFile->musicNodEnabled != wApp->musicNodEnabled ||
@@ -6817,6 +7001,8 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->cursorStyle != wApp->cursorStyle || rReg->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture ||
             rReg->pinned != wApp->pinned || rReg->hideCat != wApp->hideCat ||
+            rReg->autoHideTextInput != wApp->autoHideTextInput ||
+            rReg->textInputHideMode != wApp->textInputHideMode ||
             rReg->longPressTime != wApp->longPressTime ||
             rReg->cursorDistance != wApp->cursorDistance ||
             rReg->musicNodEnabled != wApp->musicNodEnabled ||
@@ -7432,6 +7618,44 @@ int runSelfTest(HINSTANCE hInst) {
         if (!app.catWin.visible()) hideCatOk = false;
     }
 
+    bool textAutoHideOk = true;
+    {
+        bool savedAuto = app.autoHideTextInput;
+        int savedMode = app.textInputHideMode;
+        // Verify the mouse hook can be installed without requiring a keyboard hook.
+        App* previousGlobalApp = g_app;
+        g_app = &app;
+        bool hooksInstalled = app.installMouseHook();
+        if (!hooksInstalled) textAutoHideOk = false;
+        if (hooksInstalled) app.uninstallMouseHook();
+        g_app = previousGlobalApp;
+        app.lastTextKeyTickMs.store(GetTickCount64(), std::memory_order_release);
+        if (!app.textInputModeActive()) textAutoHideOk = false;
+        app.lastTextKeyTickMs.store(0, std::memory_order_release);
+        app.autoHideTextInput = true;
+        app.textInputHideMode = 0;
+        app.setTextInputHidden(true, t);
+        app.renderFrame(t); t += 16.0;
+        // Semi-transparent mode stays rendered and visible, only the layer alpha drops.
+        if (!app.textInputHidden || !app.isCatInteractionSuppressed() || app.isCatHiddenForDisplay() || !app.catWin.visible() || app.yarnWin.visible()) textAutoHideOk = false;
+        // Switching to full hidden while active must hide immediately and restore on leaving.
+        app.setTextInputHideMode(1);
+        app.renderFrame(t); t += 16.0;
+        if (!app.isCatHiddenForDisplay() || app.catWin.visible()) textAutoHideOk = false;
+        app.setTextInputHidden(false, t);
+        app.renderFrame(t); t += 16.0;
+        if (app.textInputHidden || app.isCatInteractionSuppressed() || app.isCatHiddenForDisplay() || !app.catWin.visible()) textAutoHideOk = false;
+        // Transient hide never mutates the user's manual hide preference.
+        app.hideCat = false;
+        app.textInputHideMode = 1;
+        app.setTextInputHidden(true, t);
+        if (app.hideCat || !app.isCatHiddenForDisplay()) textAutoHideOk = false;
+        app.setTextInputHidden(false, t);
+        app.renderFrame(t); t += 16.0;
+        app.textInputHideMode = savedMode;
+        app.autoHideTextInput = savedAuto;
+    }
+
     bool workshopOk = true;
     {
         bool savedEnabled = app.customCatEnabled;
@@ -7548,6 +7772,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " workshop_ok=" << (workshopOk ? "true" : "false")
         << " image_recog_ok=" << (imageRecogOk ? "true" : "false")
         << " hide_cat_ok=" << (hideCatOk ? "true" : "false")
+        << " text_autohide_ok=" << (textAutoHideOk ? "true" : "false")
         << " dizzy_ok=" << (dizzyOk ? "true" : "false")
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
@@ -7558,7 +7783,7 @@ int runSelfTest(HINSTANCE hInst) {
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
         !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !pinOk || !timeOk ||
         !fontsOk || !taskbarTextOk || !raisingOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
-        !musicNodOk || !sleepControlOk || !newMotionOk) return 3;
+        !musicNodOk || !sleepControlOk || !newMotionOk || !textAutoHideOk) return 3;
     return 0;
 }
 
@@ -7771,6 +7996,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.addTrayIcon();
     hideTrayIconInOverflow();
     SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
+    SetTimer(app.msgHwnd, IDT_TYPING_POLL, 10, nullptr);
 
     // High-resolution waitable timer (Windows 10 1803+ / Windows 11)
     app.waitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -7843,6 +8069,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.updateRaiseClock(true);
     app.closing = true;
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
+    KillTimer(app.msgHwnd, IDT_TYPING_POLL);
     if (app.taskbarTextReady) {
         app.taskbarText.update(false);
         app.taskbarText.destroy();

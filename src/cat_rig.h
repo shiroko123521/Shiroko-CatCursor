@@ -2317,7 +2317,6 @@ private:
             {0.65, RAGDOLL_POINT_DARK},
             {1.00, RAGDOLL_POINT_DARK}
         };
-        paintTailGradient(ctx, rig, tailStops, 5);
         paintEarSolid(ctx, PART_EARL, RAGDOLL_POINT_DARK);
         paintEarSolid(ctx, PART_EARR, RAGDOLL_POINT_DARK);
 
@@ -2338,6 +2337,10 @@ private:
         };
         for (const auto& b : mask)
             drawSoftFaceBlob(ctx, rig, b.az, b.el, b.rx, b.ry, b.rot, RAGDOLL_POINT);
+        // Tail goes last: its depth-tested gradient must be able to cover the
+        // head when an upward run curls the tail in front of it, while parts
+        // that remain behind the head are still skipped by depthAt().
+        paintTailGradient(ctx, rig, tailStops, 5);
     }
 
     void drawSiameseCoat(Canvas2D& ctx, const SolvedRig& rig, const CoatPalette& pal, bool hi) {
@@ -2349,8 +2352,6 @@ private:
             {0.56, SIAMESE_POINT_DARK},
             {1.00, SIAMESE_POINT_DARK}
         };
-        paintTailGradient(ctx, rig, tailStops, 6);
-
         static const std::pair<double, RGBA> legStops[] = {
             {0.00, RGBA::fromHex(0xD9D2C9)},
             {0.18, SIAMESE_BODY_SHADE},
@@ -2390,6 +2391,9 @@ private:
         };
         for (const auto& b : cheeks)
             drawFaceEllipse(ctx, rig, b.az, b.el, b.rx, b.ry, b.rot, pal.cheek, 0.90, 1.0, b.falloff);
+        // Tail is painted after the head overlays so its depth-tested gradient
+        // stays opaque when it swings in front of the head during upward runs.
+        paintTailGradient(ctx, rig, tailStops, 6);
     }
 
     // Ruddy Abyssinian: warm red-orange ticked coat, cream muzzle/chest/underside,

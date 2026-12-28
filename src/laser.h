@@ -59,6 +59,7 @@ public:
 
     // SPI_SETCURSORS reloads the user's cursor scheme cleanly without touching registry.
     static bool restore() {
+        activeTextCursor_ = nullptr;
         if (SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0) != FALSE) return true;
         // Processes started from a low-integrity directory (for example an
         // unpacked workspace) are denied SPI_SETCURSORS by Windows. Reload the
@@ -70,6 +71,18 @@ public:
     // it takes its own snapshot. Then it can restore the original scheme even
     // in a Low-integrity directory where SPI_SETCURSORS is denied.
     static void rememberOriginalCursors() { captureOriginalCursors(); }
+
+    // Which global cursor slot is currently shown? Used by the text-input
+    // auto-hide feature. Our custom packs install a separate handle for the
+    // I-beam slot, so comparing against the handle stored at SetSystemCursor
+    // time works for themed, static and animated-wand cursor styles alike.
+    static bool isTextCursorShown() {
+        CURSORINFO ci{}; ci.cbSize = sizeof(ci);
+        if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return false;
+        if (activeTextCursor_) return ci.hCursor == activeTextCursor_;
+        HCURSOR nativeBeam = static_cast<HCURSOR>(LoadCursorW(nullptr, MAKEINTRESOURCEW(32513)));
+        return nativeBeam && ci.hCursor == nativeBeam;
+    }
 
     // Renders the green wire cat teaser wand with 2D bend (bx, by) in [-1, +1] x [-1, +1].
     // bx < 0 bends left, bx > 0 bends right; by < 0 bends up, by > 0 bends down.
@@ -405,6 +418,7 @@ public:
         if (style == CursorStyle::SystemNative) {
             return restore();
         }
+        if (hidden) activeTextCursor_ = nullptr;
         int size = std::max(32, GetSystemMetrics(SM_CXCURSOR));
         if (style == CursorStyle::LegacyPack) {
             if (applyLegacyPack(hidden, size)) return true;
@@ -449,6 +463,7 @@ public:
             bool ok = true;
             for (size_t i = 0; i < count; ++i) {
                 HICON copy = CopyIcon(icon);
+                if (copy && !hidden && ids[i] == 32513) activeTextCursor_ = static_cast<HCURSOR>(copy);
                 if (!copy || !SetSystemCursor(static_cast<HCURSOR>(copy), ids[i])) {
                     if (copy) DestroyIcon(copy);
                     ok = false;
@@ -504,6 +519,7 @@ public:
             // any file for the hidden state.
             HICON blank = createBitmapCursor(size, true, 16.0, 16.0, [](Canvas2D&, double) {});
             if (!blank) return false;
+            activeTextCursor_ = nullptr;
             bool ok = true;
             for (const auto& d : defs) {
                 HICON copy = static_cast<HICON>(CopyIcon(blank));
@@ -540,6 +556,7 @@ public:
                 DestroyCursor(h);
                 return false;
             }
+            if (id == 32513) activeTextCursor_ = h;
             return true;
         };
 
@@ -576,6 +593,8 @@ private:
         bool captured = false;
         std::array<HICON, 14> icons{};
     };
+
+    static inline HCURSOR activeTextCursor_ = nullptr;
 
     static SavedCursors& savedCursors() {
         static SavedCursors saved;
