@@ -24,6 +24,7 @@
 #include "laser.h"
 #include "taskbar_helpers.h"
 #include "audio_nod.h"
+#include "updater.h"
 #if defined(_MSC_VER)
 #pragma comment(lib, "gdiplus.lib")
 #endif
@@ -46,6 +47,8 @@
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 namespace {
 
@@ -54,6 +57,7 @@ constexpr UINT WM_APP_TRAY  = WM_APP + 1;
 constexpr UINT WM_APP_MOUSE = WM_APP + 2;
 constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT WM_APP_WAKE  = WM_APP + 4;
+constexpr UINT WM_APP_UPDATE = WM_APP + 5;
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
@@ -93,6 +97,9 @@ constexpr UINT IDM_CREATIVE_WORKSHOP = 1065;
 constexpr UINT IDM_AUTO_HIDE_TEXT_INPUT = 1066;
 constexpr UINT IDM_TEXT_INPUT_TRANSLUCENT = 1067;
 constexpr UINT IDM_TEXT_INPUT_FULL_HIDE = 1068;
+constexpr UINT IDM_UPDATE_OFFICIAL = 1070;
+constexpr UINT IDM_UPDATE_MIRROR = 1071;
+constexpr UINT IDM_AUTO_UPDATE = 1072;
 constexpr UINT IDM_TASKBAR_TEXT_VISIBLE       = 1160;
 constexpr UINT IDM_TASKBAR_TEXT_LOCKED        = 1161;
 constexpr UINT IDM_TASKBAR_TEXT_EDIT          = 1162;
@@ -2429,6 +2436,10 @@ struct App {
     bool autoHideTextInput = true; // hide only while pointer is I-beam / focused control has text caret
     bool textInputHidden = false;
     int textInputHideMode = 0; // 0 = semi-transparent (30%), 1 = completely hidden
+    bool autoUpdateEnabled = true;
+    std::atomic<bool> updateBusy{false};
+    std::atomic<bool> updateInteractive{false};
+    std::wstring updateReadyExe, updateReadyVersion;
     double textInputClearAtMs = 0.0;
     double nextTextInputProbeMs = 0.0;
     std::atomic<unsigned long long> lastTextKeyTickMs{0}; // timestamp only; no key content is recorded
@@ -2620,6 +2631,8 @@ struct App {
         if (f >> textHideModeSetting && (textHideModeSetting == 0 || textHideModeSetting == 1)) {
             textInputHideMode = textHideModeSetting;
         }
+        int autoUpdateSetting = 1;
+        if (f >> autoUpdateSetting && (autoUpdateSetting == 0 || autoUpdateSetting == 1)) autoUpdateEnabled = autoUpdateSetting != 0;
         return true;
     }
 
@@ -2645,7 +2658,8 @@ struct App {
           << raiseSpent << "\n" << raiseTotalXp << "\n"
           << raisePanelOpacity << "\n"
           << (autoHideTextInput ? 1 : 0) << "\n"
-          << textInputHideMode << "\n";
+          << textInputHideMode << "\n"
+          << (autoUpdateEnabled ? 1 : 0) << "\n";
         f.flush();
         return f.good();
     }
@@ -2683,6 +2697,7 @@ struct App {
         if (readDword(L"HideCat", v) && v <= 1) { hideCat = (v != 0); anyLoaded = true; }
         if (readDword(L"AutoHideTextInput", v) && v <= 1) { autoHideTextInput = (v != 0); anyLoaded = true; }
         if (readDword(L"TextInputHideMode", v) && v <= 1) { textInputHideMode = static_cast<int>(v); anyLoaded = true; }
+        if (readDword(L"AutoUpdateEnabled", v) && v <= 1) { autoUpdateEnabled = (v != 0); anyLoaded = true; }
         if (readDword(L"CursorDistance", v) && isCursorDistanceOption(static_cast<int>(v))) {
             cursorDistance = static_cast<int>(v);
             anyLoaded = true;
@@ -2749,6 +2764,7 @@ struct App {
         writeDword(L"HideCat", hideCat ? 1u : 0u);
         writeDword(L"AutoHideTextInput", autoHideTextInput ? 1u : 0u);
         writeDword(L"TextInputHideMode", static_cast<DWORD>(textInputHideMode));
+        writeDword(L"AutoUpdateEnabled", autoUpdateEnabled ? 1u : 0u);
         writeDword(L"CursorDistance", static_cast<DWORD>(cursorDistance));
         writeDword(L"MusicNod", musicNodEnabled ? 1u : 0u);
         writeDword(L"SleepDelay", static_cast<DWORD>(sleepDelay));
@@ -3393,6 +3409,11 @@ struct App {
         if (companionMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(companionMenu), L"日常陪伴");
         if (performanceMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(performanceMenu), L"指针与性能");
         if (systemMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(systemMenu), L"托盘与系统");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        UINT busyFlag = updateBusy.load() ? (MF_DISABLED | MF_GRAYED) : 0u;
+        AppendMenuW(menu, MF_STRING | busyFlag, IDM_UPDATE_OFFICIAL, L"官方 GitHub 下载更新");
+        AppendMenuW(menu, MF_STRING | busyFlag, IDM_UPDATE_MIRROR, L"国内镜像 GitHub 下载更新");
+        AppendMenuW(menu, MF_STRING | (autoUpdateEnabled ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_UPDATE, L"自动检查更新");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
@@ -5224,6 +5245,41 @@ struct App {
         if (!selfTest) savePrefs();
     }
 
+    struct UpdateJob { App* app; catup::Route route; };
+    static DWORD WINAPI updateThreadEntry(LPVOID param) {
+        auto* job = static_cast<UpdateJob*>(param); App* self = job->app; catup::Route route = job->route; delete job;
+        catup::Outcome oc = catup::performUpdate(route);
+        if (oc.result == catup::Ready) { self->updateReadyExe = oc.exePath; self->updateReadyVersion = oc.version; }
+        PostMessageW(self->msgHwnd, WM_APP_UPDATE, static_cast<WPARAM>(oc.result), 0);
+        return 0;
+    }
+    void startUpdate(catup::Route route, bool interactive) {
+        if (selfTest) return;
+        if (updateBusy.exchange(true)) {
+            if (interactive) MessageBoxW(msgHwnd, L"更新任务正在进行中，请稍候。", L"小猫光标 · 软件更新", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        updateInteractive.store(interactive);
+        updateReadyExe.clear(); updateReadyVersion.clear();
+        auto* job = new UpdateJob{this, route};
+        HANDLE th = CreateThread(nullptr, 0, updateThreadEntry, job, 0, nullptr);
+        if (!th) { delete job; updateBusy.store(false); if (interactive) MessageBoxW(msgHwnd, L"无法启动更新线程。", L"小猫光标 · 软件更新", MB_OK | MB_ICONERROR); return; }
+        CloseHandle(th);
+        if (interactive) updateTrayTip(L"猫猫光标 · 正在检查更新…");
+    }
+    bool launchReadyUpdate() {
+        if (updateReadyExe.empty()) return false;
+        std::wstring cmd = L"\"" + updateReadyExe + L"\" --wait-pid " + std::to_wstring(GetCurrentProcessId());
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
+        STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(updateReadyExe.c_str(), buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return true;
+    }
+    void toggleAutoUpdate() {
+        autoUpdateEnabled = !autoUpdateEnabled; savePrefs();
+    }
+
     // Hide/show only the cat sprite. Unlike "pause and restore system pointer",
     // this leaves the custom cursor, tray UI, taskbar text and records running.
     void toggleHideCat() {
@@ -6232,6 +6288,27 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app->armNextTimer(now);
             }
             return 0;
+        case WM_APP_UPDATE:
+            if (g_app) {
+                g_app->updateBusy.store(false);
+                g_app->updateTrayTip(L"猫猫光标");
+                auto result = static_cast<catup::Result>(wp);
+                if (result == catup::Ready) {
+                    std::wstring msg = L"新版本 v" + g_app->updateReadyVersion + L" 已下载并通过完整性校验。\n\n是否立即重启并切换到新版本？\n养成的进度、金币与装扮都会保留。";
+                    if (MessageBoxW(hwnd, msg.c_str(), L"小猫光标 · 更新已就绪", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                        if (g_app->launchReadyUpdate()) { DestroyWindow(hwnd); return 0; }
+                        MessageBoxW(hwnd, L"无法启动新版本，当前版本会继续正常运行。", L"小猫光标 · 软件更新", MB_OK | MB_ICONERROR);
+                    } else g_app->updateTrayTip(L"猫猫光标 · 更新待重启");
+                } else if (g_app->updateInteractive.load()) {
+                    if (result == catup::NoUpdate) {
+                        std::wstring msg = L"当前已是最新版本 v" + std::wstring(catup::CURRENT_VERSION) + L"。";
+                        MessageBoxW(hwnd, msg.c_str(), L"小猫光标 · 软件更新", MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        MessageBoxW(hwnd, L"本次更新失败：当前线路不可用，或下载校验未通过。\n\n可以切换到“官方 GitHub”或“国内镜像 GitHub”重试。", L"小猫光标 · 软件更新", MB_OK | MB_ICONWARNING);
+                    }
+                }
+            }
+            return 0;
         case WM_APP_GUARD_DEAD:
             if (g_app && !g_app->closing) {
                 g_app->restoreCursor();
@@ -6269,6 +6346,9 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDM_AUTO_HIDE_TEXT_INPUT: g_app->toggleAutoHideTextInput(); redrawNow = true; break;
                     case IDM_TEXT_INPUT_TRANSLUCENT: g_app->setTextInputHideMode(0); redrawNow = true; break;
                     case IDM_TEXT_INPUT_FULL_HIDE: g_app->setTextInputHideMode(1); redrawNow = true; break;
+                    case IDM_UPDATE_OFFICIAL: g_app->startUpdate(catup::Official, true); break;
+                    case IDM_UPDATE_MIRROR: g_app->startUpdate(catup::Mirror, true); break;
+                    case IDM_AUTO_UPDATE: g_app->toggleAutoUpdate(); redrawNow = true; break;
                     case IDM_RAISE_TOGGLE: g_app->toggleRaisingMode(nowMs()); break;
                     case IDM_FPS_AUTO:    g_app->fpsCap = 0;    g_app->savePrefs(); break;
                     case IDM_FPS_60:      g_app->fpsCap = 60;   g_app->savePrefs(); break;
@@ -6955,6 +7035,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->hideCat = true;
         wApp->autoHideTextInput = false;
         wApp->textInputHideMode = 1;
+        wApp->autoUpdateEnabled = false;
         wApp->musicNodEnabled = true;
         wApp->sleepDelay = 60;
         wApp->sleepCancelled = true;
@@ -6978,6 +7059,7 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->pinned != wApp->pinned || rFile->hideCat != wApp->hideCat ||
             rFile->autoHideTextInput != wApp->autoHideTextInput ||
             rFile->textInputHideMode != wApp->textInputHideMode ||
+            rFile->autoUpdateEnabled != wApp->autoUpdateEnabled ||
             rFile->longPressTime != wApp->longPressTime ||
             rFile->cursorDistance != wApp->cursorDistance ||
             rFile->musicNodEnabled != wApp->musicNodEnabled ||
@@ -7003,6 +7085,7 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->pinned != wApp->pinned || rReg->hideCat != wApp->hideCat ||
             rReg->autoHideTextInput != wApp->autoHideTextInput ||
             rReg->textInputHideMode != wApp->textInputHideMode ||
+            rReg->autoUpdateEnabled != wApp->autoUpdateEnabled ||
             rReg->longPressTime != wApp->longPressTime ||
             rReg->cursorDistance != wApp->cursorDistance ||
             rReg->musicNodEnabled != wApp->musicNodEnabled ||
@@ -7904,7 +7987,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         freeArgs();
         return runBench(hInst, sec);
     }
+    DWORD waitParentPid = 0;
+    if (argc >= 3 && wcscmp(argv[1], L"--wait-pid") == 0) waitParentPid = static_cast<DWORD>(_wtoi(argv[2]));
     freeArgs();
+    if (waitParentPid) {
+        // A freshly downloaded version is launched from its permanent version
+        // folder while the old process is still exiting. Wait for it to release
+        // the single-instance mutex before continuing normal startup.
+        HANDLE oldProc = OpenProcess(SYNCHRONIZE, FALSE, waitParentPid);
+        if (oldProc) { WaitForSingleObject(oldProc, 20000); CloseHandle(oldProc); }
+    }
 
     // Single-instance mutex
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\CatCursor.Windows");
@@ -8028,6 +8120,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         app.armNextTimer(tNow);
     }
     app.refreshTaskbarText();
+    if (app.autoUpdateEnabled) app.startUpdate(catup::Auto, false);
 
     // Shed one-time initialization pages
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
