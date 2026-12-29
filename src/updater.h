@@ -17,7 +17,7 @@
 
 namespace catup {
 inline thread_local long rsaDebugStatus = 0;
-inline constexpr wchar_t CURRENT_VERSION[] = L"1.0.10";
+inline constexpr wchar_t CURRENT_VERSION[] = L"1.1.0";
 inline constexpr wchar_t OWNER_REPO[] = L"shiroko123521/Shiroko-CatCursor";
 enum Route { Official = 0, Mirror = 1, Auto = 2 };
 enum Result { NoUpdate = 0, Ready = 1, Failed = 2 };

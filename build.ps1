@@ -49,7 +49,7 @@ cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICOD
     if ($LASTEXITCODE -ne 0) { throw "windres failed with exit code $LASTEXITCODE" }
     # GCC's MinGW runtime auto-links its own default-manifest.o (asInvoker). 
     # Put an empty MANIFEST-neutral object in a -B prefix directory so our
-    # resource.rc manifest (requireAdministrator) is the only manifest embedded.
+    # app.manifest (asInvoker, for HKCU Run auto-start) is embedded through resource.rc.
     $manifestStub = Join-Path $buildDir "manifest-stub.c"
     "void catcursor_manifest_anchor(void) {}" | Set-Content -Path $manifestStub -Encoding ASCII
     & (Join-Path $mingwBin "g++.exe") -c $manifestStub -o (Join-Path $buildDir "default-manifest.o")

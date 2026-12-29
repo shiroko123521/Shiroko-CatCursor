@@ -478,7 +478,7 @@ public:
 
         bool MA = (pA_.name == ClipId::Idle && !mA_.active && !j_.active && !w_.active && eV_ == 0.0 && nA_ == ClipId::Idle && !zA_.has_value());
         if (MA && !Z_.active && !isTrick(pA_.name) && XA_ > (uA ? 0.2 : 0.5)) {
-            double CA = pickRestYaw();
+            double CA = pickSettleYaw();
             if (std::fabs(CatPose::wrap(CA - q_)) > 0.25) Z_ = {true, CA, 95.0 / oA_};
         }
         if (MA && !Z_.active && tq_.active && tq_.t < 0.5 && std::cos(q_) < 0.45) {
@@ -1199,15 +1199,27 @@ private:
         return {(m.x - U.x) / 0.05, (m.y - U.y) / 0.05};
     }
 
+    double restYawPenalty(double D) const {
+        double u = toScrX(wq(RA_.x) - oA_ * std::sin(D));
+        double k = toScrY(Bq(RA_.y) - oA_ * std::cos(D));
+        double px = std::max({0.0, 20.0 - u / GA_, u / GA_ - (PA_ / GA_ - 20.0)});
+        return 0.06 * px + ((k > 60.0 * GA_ && k < Uq_) ? 0.0 : 50.0);
+    }
+
+    // The rig can draw Sit/Sleep from any yaw. Keep the current facing when the
+    // resting cat still fits on-screen, so the cat does not spin back to the old
+    // left-facing "photo" yaw before sitting. Only fall back to the safe rest-yaw
+    // search when the current facing would put the resting anchor against an edge.
+    double pickSettleYaw() const {
+        double i = CatPose::wrap(q_);
+        if (restYawPenalty(i) == 0.0) return i;
+        return pickRestYaw();
+    }
+
     double pickRestYaw() const {
         double i = CatPose::wrap(q_);
         constexpr double I = -1.35, E = -0.5;
-        auto penalty = [&](double D) {
-            double u = toScrX(wq(RA_.x) - oA_ * std::sin(D));
-            double k = toScrY(Bq(RA_.y) - oA_ * std::cos(D));
-            double px = std::max({0.0, 20.0 - u / GA_, u / GA_ - (PA_ / GA_ - 20.0)});
-            return 0.06 * px + ((k > 60.0 * GA_ && k < Uq_) ? 0.0 : 50.0);
-        };
+        auto penalty = [&](double D) { return restYawPenalty(D); };
         if (i > I && i < E && penalty(i) == 0.0) return i;
         double bestU = i, bestCost = 1e9;
         for (int D = -20; D <= 20; ++D) {

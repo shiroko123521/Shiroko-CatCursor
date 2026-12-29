@@ -112,7 +112,11 @@ constexpr UINT IDM_TASKBAR_TEXT_RESET_POS     = 1170;
 constexpr UINT IDM_TASKBAR_TEXT_BG_TRANSPARENT = 1171;
 constexpr UINT IDM_TASKBAR_TEXT_COLOR_BASE    = 1240; // 24 solid background colors
 constexpr UINT IDM_CAT_DISTANCE_BASE          = 1300; // cat-to-cursor distance presets
+constexpr UINT IDM_CAT_DIRECTION_BASE         = 1310; // cat placement relative to travel direction
+constexpr UINT IDM_CAT_OFFSET_X_BASE          = 1480; // manual horizontal offset presets
+constexpr UINT IDM_CAT_OFFSET_Y_BASE          = 1500; // manual vertical offset presets
 constexpr int kCursorDistanceValues[]         = {0, 20, 40, 60, 80, 100, 120, 140};
+constexpr int kCursorOffsetValues[]           = {-140, -120, -100, -80, -60, -40, -20, 0, 20, 40, 60, 80, 100, 120, 140};
 constexpr UINT IDM_SLEEP_CANCELLED            = 1061;
 constexpr UINT IDM_SLEEP_DELAY_BASE           = 1320;
 constexpr int kSleepDelayValues[]             = {5, 15, 30, 60, 120, 300, 600}; // seconds
@@ -547,6 +551,24 @@ bool isCursorDistanceOption(int value) {
     return false;
 }
 
+bool isCursorOffsetOption(int value) {
+    for (int option : kCursorOffsetValues) {
+        if (option == value) return true;
+    }
+    return false;
+}
+
+int nearestCursorOffsetOption(double value) {
+    int best = kCursorOffsetValues[0];
+    for (int option : kCursorOffsetValues) {
+        if (std::fabs(static_cast<double>(option) - value) <
+            std::fabs(static_cast<double>(best) - value)) {
+            best = option;
+        }
+    }
+    return best;
+}
+
 bool isSleepDelayOption(int value) {
     for (int option : kSleepDelayValues) {
         if (option == value) return true;
@@ -559,6 +581,133 @@ bool isCatOpacityOption(int value) {
     }
     return false;
 }
+
+enum class CursorDirectionMode : int {
+    FollowBehind = 0, // trail the pointer motion (cat chases the mouse)
+    FollowAhead  = 1, // lead the pointer motion (cat is chased by the mouse)
+    FixedRight   = 2, // always to the right, independent of pointer motion
+    ManualXY     = 3  // fixed four-way X/Y offset, independent of pointer motion
+};
+
+bool isCursorDirectionOption(int value) {
+    return value >= static_cast<int>(CursorDirectionMode::FollowBehind) &&
+           value <= static_cast<int>(CursorDirectionMode::ManualXY);
+}
+
+// Smooth direction-aware offset for "小猫距离光标".
+//
+// The cat starts on the right before the pointer has moved. Once the pointer is
+// clearly moving, the offset heading rotates around the pointer (never through
+// it) to trail or lead the motion. When the pointer stops, the heading holds its
+// last direction, so a pause while selecting or copying does not make the cat
+// hop to the other side. FixedRight always aims for the right-hand side.
+struct CursorPlacementState {
+    static constexpr double kStartSpeed   = 40.0;  // DIP/s: start following a moving pointer
+    static constexpr double kStopSpeed    = 18.0;  // DIP/s: hysteresis before holding the last side
+    static constexpr double kVelocityTau  = 0.060; // s: pointer-velocity smoothing
+    static constexpr double kHeadingTau   = 0.045; // s: offset angular easing
+    static constexpr double kMaxTurnRate  = 14.0;  // rad/s: cap so a reversal stays graceful
+    static constexpr double kMaxRawSpeed  = 3000.0; // DIP/s: ignore absurd warp spikes
+    static constexpr double kPi           = 3.14159265358979323846;
+
+    bool hasSample = false;
+    bool hasUpdate = false;
+    double lastX = 0.0, lastY = 0.0;
+    double lastSampleMs = 0.0, lastUpdateMs = 0.0;
+    double velX = 0.0, velY = 0.0;       // smoothed pointer velocity, DIP/s
+    bool steering = false;               // true while the pointer is clearly moving
+    double headingX = 1.0, headingY = 0.0; // unit offset direction from the pointer
+
+    void reset() {
+        hasSample = false;
+        hasUpdate = false;
+        lastX = lastY = 0.0;
+        lastSampleMs = lastUpdateMs = 0.0;
+        velX = velY = 0.0;
+        steering = false;
+        headingX = 1.0;
+        headingY = 0.0;
+    }
+
+    // Returns true when the effective offset changed enough to re-feed the controller.
+    bool update(double x, double y, double nowMs, int distance, CursorDirectionMode mode) {
+        if (distance <= 0) {
+            reset();
+            return false;
+        }
+
+        const double oldOffsetX = headingX * distance;
+        const double oldOffsetY = headingY * distance;
+        const double stepDt = hasUpdate
+            ? std::clamp((nowMs - lastUpdateMs) / 1000.0, 0.0, 0.05)
+            : 0.016;
+        lastUpdateMs = nowMs;
+        hasUpdate = true;
+
+        if (!hasSample) {
+            hasSample = true;
+            lastX = x; lastY = y; lastSampleMs = nowMs;
+            velX = velY = 0.0;
+            steering = false;
+        } else {
+            const double sampleDt = (nowMs - lastSampleMs) / 1000.0;
+            const double dx = x - lastX, dy = y - lastY;
+            lastX = x; lastY = y;
+            if (sampleDt > 0.12) {
+                // Sleep / suspend gap: never infer motion from the stale jump.
+                velX = velY = 0.0;
+                steering = false;
+            } else if (sampleDt > 0.0) {
+                const double rawDt = std::max(sampleDt, 0.004);
+                double rawVx = dx / rawDt, rawVy = dy / rawDt;
+                const double rawSpeed = std::hypot(rawVx, rawVy);
+                if (rawSpeed > kMaxRawSpeed) {
+                    rawVx *= kMaxRawSpeed / rawSpeed;
+                    rawVy *= kMaxRawSpeed / rawSpeed;
+                }
+                const double alpha = 1.0 - std::exp(-sampleDt / kVelocityTau);
+                velX += (rawVx - velX) * alpha;
+                velY += (rawVy - velY) * alpha;
+            }
+            lastSampleMs = nowMs;
+        }
+
+        const double speed = std::hypot(velX, velY);
+        if (!steering && speed >= kStartSpeed) steering = true;
+        else if (steering && speed <= kStopSpeed) steering = false;
+
+        // Hold the current heading while still; only FixedRight keeps aiming right.
+        double wantX = headingX, wantY = headingY;
+        if (mode == CursorDirectionMode::FixedRight) {
+            wantX = 1.0;
+            wantY = 0.0;
+        } else if (steering && speed > 1e-6) {
+            wantX = velX / speed;
+            wantY = velY / speed;
+            if (mode == CursorDirectionMode::FollowBehind) {
+                wantX = -wantX;
+                wantY = -wantY;
+            }
+        }
+
+        const double currentAngle = std::atan2(headingY, headingX);
+        const double wantedAngle = std::atan2(wantY, wantX);
+        const double delta = std::remainder(wantedAngle - currentAngle, 2.0 * kPi);
+        double turn = delta * (1.0 - std::exp(-stepDt / kHeadingTau));
+        const double maxTurn = kMaxTurnRate * stepDt;
+        turn = std::clamp(turn, -maxTurn, maxTurn);
+        const double nextAngle = currentAngle + turn;
+        const double hx = std::cos(nextAngle), hy = std::sin(nextAngle);
+        const double hlen = std::hypot(hx, hy);
+        if (hlen > 1e-9) {
+            headingX = hx / hlen;
+            headingY = hy / hlen;
+        }
+
+        return std::hypot(headingX * distance - oldOffsetX,
+                          headingY * distance - oldOffsetY) > 0.01;
+    }
+};
 
 // Win10 2004+ / Win11 display affinity flag: completely invisible to screenshots & screen capture (no black box)
 constexpr DWORD kWdaNone               = 0x00000000u;
@@ -2340,7 +2489,11 @@ struct App {
     int customPatternStyle = 1; // 0 solid, 1 tabby, 2 cow patches, 3 calico patchwork
     int customTemplate = 0;
     int sizeVal = 78; // 55, 78, 116
-    int cursorDistance = 0; // 0 = follow at the cursor; otherwise the cat sits below it by N DIP
+    int cursorDistance = 0; // 0 = follow at the cursor; otherwise the cat keeps N DIP from it
+    CursorDirectionMode cursorDirectionMode = CursorDirectionMode::FollowBehind;
+    CursorPlacementState cursorPlacement;
+    int cursorOffsetX = 0; // ManualXY: signed horizontal offset in DIP (+ = right)
+    int cursorOffsetY = 0; // ManualXY: signed vertical offset in DIP (+ = down)
     int catOpacity = 100; // 10..100 percent, applied to the cat layer only
     bool raisingEnabled = false; // "养成模式": accrues time, money, feeding and affinity while on
     unsigned long long raiseActiveMs = 0;   // accumulated active-mode wall time
@@ -2633,6 +2786,18 @@ struct App {
         }
         int autoUpdateSetting = 1;
         if (f >> autoUpdateSetting && (autoUpdateSetting == 0 || autoUpdateSetting == 1)) autoUpdateEnabled = autoUpdateSetting != 0;
+        int directionSetting = 0;
+        if (f >> directionSetting && isCursorDirectionOption(directionSetting)) {
+            cursorDirectionMode = static_cast<CursorDirectionMode>(directionSetting);
+        }
+        int offsetXSetting = 0;
+        if (f >> offsetXSetting && isCursorOffsetOption(offsetXSetting)) {
+            cursorOffsetX = offsetXSetting;
+        }
+        int offsetYSetting = 0;
+        if (f >> offsetYSetting && isCursorOffsetOption(offsetYSetting)) {
+            cursorOffsetY = offsetYSetting;
+        }
         return true;
     }
 
@@ -2659,7 +2824,10 @@ struct App {
           << raisePanelOpacity << "\n"
           << (autoHideTextInput ? 1 : 0) << "\n"
           << textInputHideMode << "\n"
-          << (autoUpdateEnabled ? 1 : 0) << "\n";
+          << (autoUpdateEnabled ? 1 : 0) << "\n"
+          << static_cast<int>(cursorDirectionMode) << "\n"
+          << cursorOffsetX << "\n"
+          << cursorOffsetY << "\n";
         f.flush();
         return f.good();
     }
@@ -2698,6 +2866,18 @@ struct App {
         if (readDword(L"AutoHideTextInput", v) && v <= 1) { autoHideTextInput = (v != 0); anyLoaded = true; }
         if (readDword(L"TextInputHideMode", v) && v <= 1) { textInputHideMode = static_cast<int>(v); anyLoaded = true; }
         if (readDword(L"AutoUpdateEnabled", v) && v <= 1) { autoUpdateEnabled = (v != 0); anyLoaded = true; }
+        if (readDword(L"CursorDirection", v) && isCursorDirectionOption(static_cast<int>(v))) {
+            cursorDirectionMode = static_cast<CursorDirectionMode>(v);
+            anyLoaded = true;
+        }
+        if (readDword(L"CursorOffsetX", v) && isCursorOffsetOption(static_cast<int>(v))) {
+            cursorOffsetX = static_cast<int>(v);
+            anyLoaded = true;
+        }
+        if (readDword(L"CursorOffsetY", v) && isCursorOffsetOption(static_cast<int>(v))) {
+            cursorOffsetY = static_cast<int>(v);
+            anyLoaded = true;
+        }
         if (readDword(L"CursorDistance", v) && isCursorDistanceOption(static_cast<int>(v))) {
             cursorDistance = static_cast<int>(v);
             anyLoaded = true;
@@ -2765,6 +2945,9 @@ struct App {
         writeDword(L"AutoHideTextInput", autoHideTextInput ? 1u : 0u);
         writeDword(L"TextInputHideMode", static_cast<DWORD>(textInputHideMode));
         writeDword(L"AutoUpdateEnabled", autoUpdateEnabled ? 1u : 0u);
+        writeDword(L"CursorDirection", static_cast<DWORD>(cursorDirectionMode));
+        writeDword(L"CursorOffsetX", static_cast<DWORD>(cursorOffsetX));
+        writeDword(L"CursorOffsetY", static_cast<DWORD>(cursorOffsetY));
         writeDword(L"CursorDistance", static_cast<DWORD>(cursorDistance));
         writeDword(L"MusicNod", musicNodEnabled ? 1u : 0u);
         writeDword(L"SleepDelay", static_cast<DWORD>(sleepDelay));
@@ -3304,6 +3487,45 @@ struct App {
             }
             AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(distanceMenu), L"小猫距离光标");
         }
+        HMENU directionMenu = CreatePopupMenu();
+        if (directionMenu) {
+            addChoiceTo(directionMenu, IDM_CAT_DIRECTION_BASE + 0, L"跟着鼠标身后（追着鼠标）",
+                        cursorDirectionMode == CursorDirectionMode::FollowBehind);
+            addChoiceTo(directionMenu, IDM_CAT_DIRECTION_BASE + 1, L"跑到鼠标前面（被鼠标赶）",
+                        cursorDirectionMode == CursorDirectionMode::FollowAhead);
+            addChoiceTo(directionMenu, IDM_CAT_DIRECTION_BASE + 2, L"固定在右侧",
+                        cursorDirectionMode == CursorDirectionMode::FixedRight);
+            addChoiceTo(directionMenu, IDM_CAT_DIRECTION_BASE + 3, L"手动 XY（自由定位）",
+                        cursorDirectionMode == CursorDirectionMode::ManualXY);
+            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(directionMenu), L"小猫方位");
+        }
+        auto offsetLabel = [](bool horizontal, int value) {
+            if (value == 0) return std::wstring(L"居中");
+            std::wstring label = horizontal ? (value < 0 ? L"向左 " : L"向右 ")
+                                            : (value < 0 ? L"向上 " : L"向下 ");
+            label += std::to_wstring(value < 0 ? -value : value) + L" px";
+            return label;
+        };
+        HMENU offsetXMenu = CreatePopupMenu();
+        if (offsetXMenu) {
+            for (size_t i = 0; i < std::size(kCursorOffsetValues); ++i) {
+                int value = kCursorOffsetValues[i];
+                std::wstring label = offsetLabel(true, value);
+                addChoiceTo(offsetXMenu, IDM_CAT_OFFSET_X_BASE + static_cast<UINT>(i),
+                            label.c_str(), cursorOffsetX == value);
+            }
+            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(offsetXMenu), L"X 轴（左右）");
+        }
+        HMENU offsetYMenu = CreatePopupMenu();
+        if (offsetYMenu) {
+            for (size_t i = 0; i < std::size(kCursorOffsetValues); ++i) {
+                int value = kCursorOffsetValues[i];
+                std::wstring label = offsetLabel(false, value);
+                addChoiceTo(offsetYMenu, IDM_CAT_OFFSET_Y_BASE + static_cast<UINT>(i),
+                            label.c_str(), cursorOffsetY == value);
+            }
+            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(offsetYMenu), L"Y 轴（上下）");
+        }
         addChoiceTo(companionMenu, IDM_SLEEP_CANCELLED, L"取消小猫睡觉", sleepCancelled);
         HMENU sleepDelayMenu = CreatePopupMenu();
         if (sleepDelayMenu) {
@@ -3477,13 +3699,40 @@ struct App {
             yarn.setBounds(0.0, viewW, 0.0, viewH, sizeVal / 100.0, false);
         }
         wandInited = false;
+        cursorPlacement.reset();
     }
 
-    // "小猫距离光标": keep the cat below the pointer so the pointer / text
-    // immediately around it stays readable. Pinned mode uses its own anchor
-    // and must never receive this offset.
+    // "小猫距离光标": keep the cat N DIP from the pointer. While the pointer is
+    // still, the offset rests on the right; while it moves, the smoothed heading
+    // swings behind (default), ahead, or stays right according to "小猫方位".
+    // ManualXY replaces that radial offset with an explicit four-way X/Y offset.
+    // Pinned mode uses its own anchor and must never receive this offset.
+    double cursorTargetX(double dipX) const {
+        if (pinned) return dipX;
+        if (cursorDirectionMode == CursorDirectionMode::ManualXY) {
+            return dipX + static_cast<double>(cursorOffsetX);
+        }
+        if (cursorDistance <= 0) return dipX;
+        return dipX + cursorPlacement.headingX * static_cast<double>(cursorDistance);
+    }
+
     double cursorTargetY(double dipY) const {
-        return dipY + ((!pinned && cursorDistance > 0) ? static_cast<double>(cursorDistance) : 0.0);
+        if (pinned) return dipY;
+        if (cursorDirectionMode == CursorDirectionMode::ManualXY) {
+            return dipY + static_cast<double>(cursorOffsetY);
+        }
+        if (cursorDistance <= 0) return dipY;
+        return dipY + cursorPlacement.headingY * static_cast<double>(cursorDistance);
+    }
+
+    bool updateCursorPlacement(POINT pt, double now) {
+        if (pinned || cursorDirectionMode == CursorDirectionMode::ManualXY) {
+            cursorPlacement.reset();
+            return false;
+        }
+        const double dipX = (pt.x - monRect.left) / dpiScale;
+        const double dipY = (pt.y - monRect.top) / dpiScale;
+        return cursorPlacement.update(dipX, dipY, now, cursorDistance, cursorDirectionMode);
     }
 
     static unsigned long long raiseWallNowMs() {
@@ -3774,17 +4023,14 @@ struct App {
     }
 
     void controllerPointerMove(double dipX, double dipY, double now) {
-        if (ctrl) ctrl->pointerMove(dipX, cursorTargetY(dipY), now);
+        if (ctrl) ctrl->pointerMove(cursorTargetX(dipX), cursorTargetY(dipY), now);
     }
 
     void controllerPress(cat::PawSide side, double dipX, double dipY, double now) {
-        if (ctrl) ctrl->press(side, dipX, cursorTargetY(dipY), now);
+        if (ctrl) ctrl->press(side, cursorTargetX(dipX), cursorTargetY(dipY), now);
     }
 
-    void setCursorDistance(int distance) {
-        if (!isCursorDistanceOption(distance)) return;
-        cursorDistance = distance;
-        savePrefs();
+    void retargetCursorAfterPlacementChange() {
         if (!pinned && !isCatInteractionSuppressed() && !suspended) {
             POINT pt{};
             if (GetCursorPos(&pt)) {
@@ -3794,9 +4040,53 @@ struct App {
         }
     }
 
+    void setCursorDistance(int distance) {
+        if (!isCursorDistanceOption(distance)) return;
+        cursorDistance = distance;
+        if (cursorDirectionMode == CursorDirectionMode::ManualXY) {
+            cursorDirectionMode = CursorDirectionMode::FollowBehind;
+            cursorPlacement.reset();
+        }
+        savePrefs();
+        retargetCursorAfterPlacementChange();
+    }
+
+    void setCursorDirection(int direction) {
+        if (!isCursorDirectionOption(direction)) return;
+        if (direction == static_cast<int>(CursorDirectionMode::ManualXY) &&
+            cursorDirectionMode != CursorDirectionMode::ManualXY &&
+            cursorOffsetX == 0 && cursorOffsetY == 0 && cursorDistance > 0) {
+            // Entering manual mode starts at the current automatic offset where
+            // possible, so switching modes does not make the cat jump to the pointer.
+            cursorOffsetX = nearestCursorOffsetOption(cursorPlacement.headingX * cursorDistance);
+            cursorOffsetY = nearestCursorOffsetOption(cursorPlacement.headingY * cursorDistance);
+        }
+        cursorDirectionMode = static_cast<CursorDirectionMode>(direction);
+        savePrefs();
+        retargetCursorAfterPlacementChange();
+    }
+
+    void setCursorOffsetX(int offset) {
+        if (!isCursorOffsetOption(offset)) return;
+        cursorOffsetX = offset;
+        cursorDirectionMode = CursorDirectionMode::ManualXY;
+        cursorPlacement.reset();
+        savePrefs();
+        retargetCursorAfterPlacementChange();
+    }
+
+    void setCursorOffsetY(int offset) {
+        if (!isCursorOffsetOption(offset)) return;
+        cursorOffsetY = offset;
+        cursorDirectionMode = CursorDirectionMode::ManualXY;
+        cursorPlacement.reset();
+        savePrefs();
+        retargetCursorAfterPlacementChange();
+    }
+
     void ensureController(double dipX, double dipY, double now) {
         if (!ctrl) {
-            ctrl = std::make_unique<cat::CatController>(dipX, cursorTargetY(dipY), sizeVal / 100.0, false);
+            ctrl = std::make_unique<cat::CatController>(cursorTargetX(dipX), cursorTargetY(dipY), sizeVal / 100.0, false);
             ctrl->setBounds(viewW, viewH);
             ctrl->setSleepDelaySeconds(sleepDelay);
             ctrl->setSleepCancelled(sleepCancelled);
@@ -3805,6 +4095,7 @@ struct App {
     }
 
     void beginYarn(double dipX, double dipY) {
+        dipX = cursorTargetX(dipX);
         dipY = cursorTargetY(dipY);
         double scale = sizeVal / 100.0;
         yarn.beginAt(dipX, dipY, viewW, viewH, scale);
@@ -4632,6 +4923,8 @@ struct App {
 
     void pollPointer(POINT pt, double now) {
         updateTimeBubbleExpiry(now);
+        if (!pinned) updateMonitorFor(pt);
+        const bool offsetChanged = updateCursorPlacement(pt, now);
         if (isCatInteractionSuppressed()) {
             // Keep the custom cursor responsive while the cat itself is hidden,
             // but do not start any cat, yarn or pin interaction.
@@ -4794,7 +5087,8 @@ struct App {
                 }
             }
         }
-        if (!hasPrevPt || prevPt.x != pt.x || prevPt.y != pt.y) {
+        const bool pointerMoved = !hasPrevPt || prevPt.x != pt.x || prevPt.y != pt.y;
+        if (pointerMoved) {
             hasPrevPt = true;
             prevPt = pt;
             lastMoveMs = now;
@@ -4804,6 +5098,14 @@ struct App {
             ensureController(dipX, dipY, now);
             ctrl->setScale(sizeVal / 100.0);
             controllerPointerMove(dipX, dipY, now);
+        } else if (offsetChanged) {
+            double dipX = (pt.x - monRect.left) / dpiScale;
+            double dipY = (pt.y - monRect.top) / dpiScale;
+            ensureController(dipX, dipY, now);
+            if (ctrl) {
+                ctrl->setScale(sizeVal / 100.0);
+                controllerPointerMove(dipX, dipY, now);
+            }
         }
     }
 
@@ -5181,15 +5483,25 @@ struct App {
             return;
         }
         if (now < nextTextInputProbeMs) return;
-        nextTextInputProbeMs = now + 80.0;
+        nextTextInputProbeMs = now + 12.0;
         bool active = textInputModeActive();
         if (active) {
             textInputClearAtMs = 0.0;
             if (!textInputHidden) setTextInputHidden(true, now);
         } else if (textInputHidden) {
-            if (textInputClearAtMs == 0.0) textInputClearAtMs = now + 160.0;
+            if (textInputClearAtMs == 0.0) textInputClearAtMs = now + 80.0;
             else if (now >= textInputClearAtMs) setTextInputHidden(false, now);
         }
+    }
+
+    // Probe text-field focus / caret / typing on the 10 ms timer thread instead of
+    // waiting for the next animation frame. When the hide state flips, wake the
+    // render loop immediately so the 30% ghost appears without extra render latency.
+    void pollTextInputAutoHide() {
+        if (selfTest || suspended || closing || hideCat || !autoHideTextInput) return;
+        const bool wasHidden = textInputHidden;
+        updateTextInputAutoHide(nowMs());
+        if (wasHidden != textInputHidden) PostMessageW(msgHwnd, WM_APP_WAKE, 0, 0);
     }
 
     void toggleAutoHideTextInput() {
@@ -5220,6 +5532,9 @@ struct App {
         ULONGLONG previous = lastTextKeyTickMs.load(std::memory_order_relaxed);
         if (inputTick <= previous) return;
         lastTextKeyTickMs.store(inputTick, std::memory_order_release);
+        // A fresh key press should take effect on this same timer tick, not wait
+        // for the previous probe interval to expire.
+        nextTextInputProbeMs = 0.0;
         if (inputTick - lastTypingWakeTick >= 100ULL || inputTick < lastTypingWakeTick) {
             lastTypingWakeTick = inputTick;
             PostMessageW(msgHwnd, WM_APP_WAKE, 0, 0);
@@ -6321,6 +6636,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app->refreshTaskbarText();
             } else if (g_app && wp == IDT_TYPING_POLL) {
                 g_app->pollTypingActivity();
+                g_app->pollTextInputAutoHide();
             }
             return 0;
         case WM_COMMAND:
@@ -6522,6 +6838,17 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         } else if (code >= IDM_CAT_DISTANCE_BASE &&
                             code < IDM_CAT_DISTANCE_BASE + static_cast<UINT>(std::size(kCursorDistanceValues))) {
                             g_app->setCursorDistance(kCursorDistanceValues[code - IDM_CAT_DISTANCE_BASE]);
+                            redrawNow = true;
+                        } else if (code >= IDM_CAT_DIRECTION_BASE && code < IDM_CAT_DIRECTION_BASE + 4) {
+                            g_app->setCursorDirection(static_cast<int>(code - IDM_CAT_DIRECTION_BASE));
+                            redrawNow = true;
+                        } else if (code >= IDM_CAT_OFFSET_X_BASE &&
+                                   code < IDM_CAT_OFFSET_X_BASE + static_cast<UINT>(std::size(kCursorOffsetValues))) {
+                            g_app->setCursorOffsetX(kCursorOffsetValues[code - IDM_CAT_OFFSET_X_BASE]);
+                            redrawNow = true;
+                        } else if (code >= IDM_CAT_OFFSET_Y_BASE &&
+                                   code < IDM_CAT_OFFSET_Y_BASE + static_cast<UINT>(std::size(kCursorOffsetValues))) {
+                            g_app->setCursorOffsetY(kCursorOffsetValues[code - IDM_CAT_OFFSET_Y_BASE]);
                             redrawNow = true;
                         } else if (code >= IDM_SLEEP_DELAY_BASE &&
                                    code < IDM_SLEEP_DELAY_BASE + static_cast<UINT>(std::size(kSleepDelayValues))) {
@@ -7026,6 +7353,9 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->coat = cat::CatCoat::LuoXiaohei;
         wApp->sizeVal = 116;
         wApp->cursorDistance = 60;
+        wApp->cursorDirectionMode = CursorDirectionMode::FollowAhead;
+        wApp->cursorOffsetX = -40;
+        wApp->cursorOffsetY = 80;
         wApp->fpsCap = 60;
         wApp->cursorStyle = cat::CursorStyle::CatnipWandStatic;
         wApp->autoPauseFullscreen = false;
@@ -7062,6 +7392,9 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->autoUpdateEnabled != wApp->autoUpdateEnabled ||
             rFile->longPressTime != wApp->longPressTime ||
             rFile->cursorDistance != wApp->cursorDistance ||
+            rFile->cursorDirectionMode != wApp->cursorDirectionMode ||
+            rFile->cursorOffsetX != wApp->cursorOffsetX ||
+            rFile->cursorOffsetY != wApp->cursorOffsetY ||
             rFile->musicNodEnabled != wApp->musicNodEnabled ||
             rFile->sleepDelay != wApp->sleepDelay ||
             rFile->sleepCancelled != wApp->sleepCancelled ||
@@ -7088,6 +7421,9 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->autoUpdateEnabled != wApp->autoUpdateEnabled ||
             rReg->longPressTime != wApp->longPressTime ||
             rReg->cursorDistance != wApp->cursorDistance ||
+            rReg->cursorDirectionMode != wApp->cursorDirectionMode ||
+            rReg->cursorOffsetX != wApp->cursorOffsetX ||
+            rReg->cursorOffsetY != wApp->cursorOffsetY ||
             rReg->musicNodEnabled != wApp->musicNodEnabled ||
             rReg->sleepDelay != wApp->sleepDelay ||
             rReg->sleepCancelled != wApp->sleepCancelled ||
@@ -7288,35 +7624,262 @@ int runSelfTest(HINSTANCE hInst) {
     {
         App gapCheck;
         gapCheck.cursorDistance = 60;
-        if (std::fabs(gapCheck.cursorTargetY(100.0) - 160.0) > 0.001) cursorDistanceOk = false;
+        if (std::fabs(gapCheck.cursorTargetX(100.0) - 160.0) > 0.001) cursorDistanceOk = false;
+        if (std::fabs(gapCheck.cursorTargetY(100.0) - 100.0) > 0.001) cursorDistanceOk = false;
         gapCheck.pinned = true;
+        if (std::fabs(gapCheck.cursorTargetX(100.0) - 100.0) > 0.001) cursorDistanceOk = false;
         if (std::fabs(gapCheck.cursorTargetY(100.0) - 100.0) > 0.001) cursorDistanceOk = false;
 
-        // Live path: the controller's pointer anchor moves down by exactly the
-        // chosen distance, and returns to the real cursor when switched off.
-        if (!app.pinned && !app.hideCat && app.ctrl) {
-            POINT gapPt{center.x, center.y - 80};
+        // Live path: with the pointer still, the controller's pointer anchor
+        // moves right by exactly the chosen distance and returns when switched off.
+        if (!app.isCatInteractionSuppressed() && app.ctrl) {
+            app.cursorDirectionMode = CursorDirectionMode::FollowBehind;
+            POINT gapPt{center.x - 80, center.y};
             app.cursorDistance = 0;
             app.hasPrevPt = false;
             app.pollPointer(gapPt, t);
             t += 16.0;
             app.renderFrame(t);
-            double baseHotY = app.ctrl->update(0.0, t).hotY;
+            const auto base = app.ctrl->update(0.0, t);
             app.cursorDistance = 60;
             app.hasPrevPt = false;
             app.pollPointer(gapPt, t);
             t += 16.0;
             app.renderFrame(t);
-            double shiftedHotY = app.ctrl->update(0.0, t).hotY;
-            if (std::fabs((shiftedHotY - baseHotY) - 60.0) > 0.01) cursorDistanceOk = false;
+            const auto shifted = app.ctrl->update(0.0, t);
+            if (std::fabs((shifted.hotX - base.hotX) - 60.0) > 0.01) cursorDistanceOk = false;
+            if (std::fabs(shifted.hotY - base.hotY) > 0.01) cursorDistanceOk = false;
             app.cursorDistance = 0;
             app.hasPrevPt = false;
             app.pollPointer(gapPt, t);
             t += 16.0;
             app.renderFrame(t);
-            if (std::fabs(app.ctrl->update(0.0, t).hotY - baseHotY) > 0.01) cursorDistanceOk = false;
+            const auto restored = app.ctrl->update(0.0, t);
+            if (std::fabs(restored.hotX - base.hotX) > 0.01) cursorDistanceOk = false;
+            if (std::fabs(restored.hotY - base.hotY) > 0.01) cursorDistanceOk = false;
         } else {
             cursorDistanceOk = false;
+        }
+    }
+
+    // Four-way manual XY offset: both axes are independent and +X moves right,
+    // +Y moves down. Pinned mode and the zero-offset default never shift the cat.
+    bool cursorOffsetOk = true;
+    {
+        App offsetCheck;
+        offsetCheck.cursorDistance = 0;
+        offsetCheck.cursorDirectionMode = CursorDirectionMode::ManualXY;
+        offsetCheck.cursorOffsetX = 60;
+        offsetCheck.cursorOffsetY = -40;
+        if (std::fabs(offsetCheck.cursorTargetX(100.0) - 160.0) > 0.001) cursorOffsetOk = false;
+        if (std::fabs(offsetCheck.cursorTargetY(100.0) - 60.0) > 0.001) cursorOffsetOk = false;
+        offsetCheck.cursorOffsetX = -80;
+        offsetCheck.cursorOffsetY = 120;
+        if (std::fabs(offsetCheck.cursorTargetX(100.0) - 20.0) > 0.001) cursorOffsetOk = false;
+        if (std::fabs(offsetCheck.cursorTargetY(100.0) - 220.0) > 0.001) cursorOffsetOk = false;
+        offsetCheck.cursorOffsetX = 0;
+        offsetCheck.cursorOffsetY = 0;
+        if (std::fabs(offsetCheck.cursorTargetX(100.0) - 100.0) > 0.001) cursorOffsetOk = false;
+        if (std::fabs(offsetCheck.cursorTargetY(100.0) - 100.0) > 0.001) cursorOffsetOk = false;
+        offsetCheck.cursorOffsetX = 60;
+        offsetCheck.pinned = true;
+        if (std::fabs(offsetCheck.cursorTargetX(100.0) - 100.0) > 0.001) cursorOffsetOk = false;
+        if (std::fabs(offsetCheck.cursorTargetY(100.0) - 100.0) > 0.001) cursorOffsetOk = false;
+    }
+
+    // Verify the direction-aware placement model: moving right trails to the
+    // left, moving up trails below, and stopping KEEPS the last side (a pause
+    // while selecting/copying must not make the cat hop across the pointer).
+    bool cursorDirectionOk = true;
+    double cursorSteerRightX = 0.0, cursorSteerUpY = 0.0, cursorSteerHoldX = 0.0;
+    {
+        CursorPlacementState st;
+        double stt = 1000.0, sx = 800.0, sy = 600.0;
+        auto settle = [&](int frames) {
+            for (int i = 0; i < frames; ++i) {
+                stt += 16.0;
+                st.update(sx, sy, stt, 60, CursorDirectionMode::FollowBehind);
+            }
+        };
+        auto move = [&](double vx, double vy, int frames, int distance = 60,
+                        CursorDirectionMode mode = CursorDirectionMode::FollowBehind) {
+            for (int i = 0; i < frames; ++i) {
+                stt += 16.0;
+                sx += vx * 0.016;
+                sy += vy * 0.016;
+                st.update(sx, sy, stt, distance, mode);
+            }
+        };
+
+        settle(20);
+        if (std::fabs(st.headingX - 1.0) > 0.01 || std::fabs(st.headingY) > 0.01) cursorDirectionOk = false;
+
+        // FollowBehind while moving right: cat on the left (behind).
+        move(300.0, 0.0, 70);
+        cursorSteerRightX = st.headingX * 60.0;
+        if (std::fabs(st.headingX + 1.0) > 0.03 || std::fabs(st.headingY) > 0.05) cursorDirectionOk = false;
+        // Stop: keep the left-side trailing spot instead of hopping right.
+        move(0.0, 0.0, 120);
+        cursorSteerHoldX = st.headingX * 60.0;
+        if (std::fabs(st.headingX + 1.0) > 0.03 || std::fabs(st.headingY) > 0.05) cursorDirectionOk = false;
+
+        // FollowBehind while moving up: cat below (behind, same column).
+        move(0.0, -300.0, 70);
+        cursorSteerUpY = st.headingY * 60.0;
+        if (std::fabs(st.headingX) > 0.05 || std::fabs(st.headingY - 1.0) > 0.03) cursorDirectionOk = false;
+        move(0.0, 0.0, 120);
+        if (std::fabs(st.headingX) > 0.05 || std::fabs(st.headingY - 1.0) > 0.03) cursorDirectionOk = false;
+
+        // FollowBehind while moving left: cat on the right.
+        move(-300.0, 0.0, 70);
+        if (std::fabs(st.headingX - 1.0) > 0.03 || std::fabs(st.headingY) > 0.05) cursorDirectionOk = false;
+
+        // FollowBehind while moving down: cat above, and it holds there.
+        move(0.0, 300.0, 70);
+        if (std::fabs(st.headingX) > 0.05 || std::fabs(st.headingY + 1.0) > 0.03) cursorDirectionOk = false;
+        move(0.0, 0.0, 120);
+        if (std::fabs(st.headingX) > 0.05 || std::fabs(st.headingY + 1.0) > 0.03) cursorDirectionOk = false;
+
+        // Diagonal down-right: cat trails up-left.
+        move(300.0, 300.0, 70);
+        if (std::fabs(st.headingX + 0.7071) > 0.06 || std::fabs(st.headingY + 0.7071) > 0.06) cursorDirectionOk = false;
+
+        // FollowAhead while moving up: cat above.
+        st.reset();
+        move(0.0, -300.0, 70, 60, CursorDirectionMode::FollowAhead);
+        if (std::fabs(st.headingX) > 0.05 || std::fabs(st.headingY + 1.0) > 0.03) cursorDirectionOk = false;
+
+        // FixedRight while moving up: cat stays on the right.
+        st.reset();
+        move(0.0, -300.0, 70, 60, CursorDirectionMode::FixedRight);
+        if (std::fabs(st.headingX - 1.0) > 0.03 || std::fabs(st.headingY) > 0.05) cursorDirectionOk = false;
+
+        // "关闭（紧贴光标）" resets any active steering.
+        move(300.0, 0.0, 20, 0);
+        if (std::fabs(st.headingX - 1.0) > 1e-6 || std::fabs(st.headingY) > 1e-6 || st.steering) cursorDirectionOk = false;
+    }
+
+    // Verify the live App path (pollPointer -> controller target) in all four
+    // cardinal directions, holding the side while paused after a right or down
+    // move, plus the two alternative placement modes.
+    bool cursorLiveFollowOk = true;
+    double cursorLiveRightX = 0.0, cursorLiveUpY = 0.0, cursorLiveHoldX = 0.0, cursorLiveHoldY = 0.0;
+    {
+        if (!app.isCatInteractionSuppressed() && app.ctrl) {
+            auto offsetFrom = [&](POINT p) {
+                const auto& out = app.ctrl->update(0.0, t);
+                return std::pair<double, double>{
+                    out.hotX - (static_cast<double>(p.x - app.monRect.left) / app.dpiScale),
+                    out.hotY - (static_cast<double>(p.y - app.monRect.top) / app.dpiScale)};
+            };
+            auto closeTo = [](const std::pair<double, double>& v, double wantX, double wantY) {
+                return std::fabs(v.first - wantX) < 1.5 && std::fabs(v.second - wantY) < 1.5;
+            };
+
+            app.cursorDistance = 60;
+            app.cursorDirectionMode = CursorDirectionMode::FollowBehind;
+            app.cursorPlacement.reset();
+            POINT walk{center.x - 160, center.y};
+            app.hasPrevPt = false;
+            auto tick = [&](int frames) {
+                for (int i = 0; i < frames; ++i) {
+                    t += 16.0;
+                    app.pollPointer(walk, t);
+                    app.renderFrame(t);
+                }
+            };
+            tick(30);
+            if (!closeTo(offsetFrom(walk), 60.0, 0.0)) cursorLiveFollowOk = false;
+
+            for (int i = 0; i < 70; ++i) { walk.x += 4; t += 16.0; app.pollPointer(walk, t); app.renderFrame(t); }
+            auto off = offsetFrom(walk);
+            cursorLiveRightX = off.first;
+            if (!closeTo(off, -60.0, 0.0)) cursorLiveFollowOk = false;
+
+            // Pause while selecting/copying after a right move: keep the left-side spot.
+            tick(150);
+            off = offsetFrom(walk);
+            cursorLiveHoldX = off.first;
+            if (!closeTo(off, -60.0, 0.0)) cursorLiveFollowOk = false;
+
+            for (int i = 0; i < 70; ++i) { walk.y -= 4; t += 16.0; app.pollPointer(walk, t); app.renderFrame(t); }
+            off = offsetFrom(walk);
+            cursorLiveUpY = off.second;
+            if (!closeTo(off, 0.0, 60.0)) cursorLiveFollowOk = false;
+
+            for (int i = 0; i < 70; ++i) { walk.x -= 4; t += 16.0; app.pollPointer(walk, t); app.renderFrame(t); }
+            if (!closeTo(offsetFrom(walk), 60.0, 0.0)) cursorLiveFollowOk = false;
+
+            for (int i = 0; i < 70; ++i) { walk.y += 4; t += 16.0; app.pollPointer(walk, t); app.renderFrame(t); }
+            if (!closeTo(offsetFrom(walk), 0.0, -60.0)) cursorLiveFollowOk = false;
+
+            // Keep the pointer still after moving down: the above position is held.
+            tick(150);
+            off = offsetFrom(walk);
+            cursorLiveHoldY = off.second;
+            if (!closeTo(off, 0.0, -60.0)) cursorLiveFollowOk = false;
+
+            // FollowAhead moving up: cat above the pointer.
+            walk = {center.x - 60, center.y + 120};
+            app.cursorDirectionMode = CursorDirectionMode::FollowAhead;
+            app.cursorPlacement.reset();
+            app.hasPrevPt = false;
+            tick(20);
+            for (int i = 0; i < 70; ++i) { walk.y -= 4; t += 16.0; app.pollPointer(walk, t); app.renderFrame(t); }
+            if (!closeTo(offsetFrom(walk), 0.0, -60.0)) cursorLiveFollowOk = false;
+
+            // FixedRight moving up: stays on the right.
+            app.cursorDirectionMode = CursorDirectionMode::FixedRight;
+            app.cursorPlacement.reset();
+            app.hasPrevPt = false;
+            tick(10);
+            for (int i = 0; i < 70; ++i) { walk.y -= 4; t += 16.0; app.pollPointer(walk, t); app.renderFrame(t); }
+            if (!closeTo(offsetFrom(walk), 60.0, 0.0)) cursorLiveFollowOk = false;
+
+            // Restore the normal state before the later tests.
+            app.cursorDirectionMode = CursorDirectionMode::FollowBehind;
+            app.cursorDistance = 0;
+            app.cursorPlacement.reset();
+            app.hasPrevPt = false;
+            app.pollPointer(walk, t);
+            app.renderFrame(t);
+        } else {
+            cursorLiveFollowOk = false;
+        }
+    }
+
+    // Verify that settling into Sit does not rotate the cat back to the old
+    // left-facing rest pose. The last travel facing must survive the sit in all
+    // four directions; the rig renders Sit at any yaw.
+    bool restFacingOk = true;
+    double restFacingMaxDiffDeg = 0.0;
+    {
+        struct RestDir { double dx, dy; };
+        const RestDir restDirs[] = {{6.0, 0.0}, {-6.0, 0.0}, {0.0, -6.0}, {0.0, 6.0}};
+        for (const auto& d : restDirs) {
+            cat::CatController rc(960.0, 540.0, 0.78, false);
+            rc.setBounds(1920.0, 1080.0);
+            double rt = 1000.0, rx = 960.0, ry = 540.0;
+            auto ro = rc.update(0.016, rt);
+            for (int i = 0; i < 60; ++i) {
+                rt += 16.0;
+                rx += d.dx;
+                ry += d.dy;
+                rc.pointerMove(rx, ry, rt);
+                ro = rc.update(0.016, rt);
+            }
+            const double runYaw = ro.pose.root.yaw;
+            bool reachedSit = false;
+            for (int i = 0; i < 180; ++i) {
+                rt += 16.0;
+                rc.pointerMove(rx, ry, rt);
+                ro = rc.update(0.016, rt);
+                if (std::strcmp(ro.state, "sit") == 0) reachedSit = true;
+            }
+            const double diffDeg = std::fabs(std::remainder(ro.pose.root.yaw - runYaw,
+                                                             2.0 * 3.14159265358979323846)) * 180.0 / 3.14159265358979323846;
+            restFacingMaxDiffDeg = std::max(restFacingMaxDiffDeg, diffDeg);
+            if (!reachedSit || diffDeg > 2.0) restFacingOk = false;
         }
     }
 
@@ -7844,6 +8407,18 @@ int runSelfTest(HINSTANCE hInst) {
         << " prefs_ok=" << (prefsOk ? "true" : "false")
         << " pin_ok=" << (pinOk ? "true" : "false")
         << " cursor_distance_ok=" << (cursorDistanceOk ? "true" : "false")
+        << " cursor_offset_ok=" << (cursorOffsetOk ? "true" : "false")
+        << " cursor_direction_ok=" << (cursorDirectionOk ? "true" : "false")
+        << " cursor_live_follow_ok=" << (cursorLiveFollowOk ? "true" : "false")
+        << " cursor_steer_right_x=" << cursorSteerRightX
+        << " cursor_steer_up_y=" << cursorSteerUpY
+        << " cursor_steer_hold_x=" << cursorSteerHoldX
+        << " cursor_live_right_x=" << cursorLiveRightX
+        << " cursor_live_up_y=" << cursorLiveUpY
+        << " cursor_live_hold_x=" << cursorLiveHoldX
+        << " cursor_live_hold_y=" << cursorLiveHoldY
+        << " rest_facing_ok=" << (restFacingOk ? "true" : "false")
+        << " rest_facing_max_diff_deg=" << restFacingMaxDiffDeg
         << " music_nod_ok=" << (musicNodOk ? "true" : "false")
         << " sleep_control_ok=" << (sleepControlOk ? "true" : "false")
         << " new_motion_ok=" << (newMotionOk ? "true" : "false")
@@ -7866,6 +8441,7 @@ int runSelfTest(HINSTANCE hInst) {
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
         !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !pinOk || !timeOk ||
         !fontsOk || !taskbarTextOk || !raisingOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
+        !cursorDirectionOk || !cursorLiveFollowOk || !restFacingOk || !cursorOffsetOk ||
         !musicNodOk || !sleepControlOk || !newMotionOk || !textAutoHideOk) return 3;
     return 0;
 }
