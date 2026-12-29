@@ -5571,14 +5571,14 @@ struct App {
     void startUpdate(catup::Route route, bool interactive) {
         if (selfTest) return;
         if (updateBusy.exchange(true)) {
-            if (interactive) MessageBoxW(msgHwnd, L"更新任务正在进行中，请稍候。", L"小猫光标 · 软件更新", MB_OK | MB_ICONINFORMATION);
+    if (interactive) MessageBoxW(msgHwnd, L"更新任务正在进行中，请稍候。", L"小猫光标 · 软件更新", MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
             return;
         }
         updateInteractive.store(interactive);
         updateReadyExe.clear(); updateReadyVersion.clear();
         auto* job = new UpdateJob{this, route};
         HANDLE th = CreateThread(nullptr, 0, updateThreadEntry, job, 0, nullptr);
-        if (!th) { delete job; updateBusy.store(false); if (interactive) MessageBoxW(msgHwnd, L"无法启动更新线程。", L"小猫光标 · 软件更新", MB_OK | MB_ICONERROR); return; }
+    if (!th) { delete job; updateBusy.store(false); if (interactive) MessageBoxW(msgHwnd, L"无法启动更新线程。", L"小猫光标 · 软件更新", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND); return; }
         CloseHandle(th);
         if (interactive) updateTrayTip(L"猫猫光标 · 正在检查更新…");
     }
@@ -6610,16 +6610,16 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 auto result = static_cast<catup::Result>(wp);
                 if (result == catup::Ready) {
                     std::wstring msg = L"新版本 v" + g_app->updateReadyVersion + L" 已下载并通过完整性校验。\n\n是否立即重启并切换到新版本？\n养成的进度、金币与装扮都会保留。";
-                    if (MessageBoxW(hwnd, msg.c_str(), L"小猫光标 · 更新已就绪", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    if (MessageBoxW(hwnd, msg.c_str(), L"小猫光标 · 更新已就绪", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES) {
                         if (g_app->launchReadyUpdate()) { DestroyWindow(hwnd); return 0; }
-                        MessageBoxW(hwnd, L"无法启动新版本，当前版本会继续正常运行。", L"小猫光标 · 软件更新", MB_OK | MB_ICONERROR);
+                        MessageBoxW(hwnd, L"无法启动新版本，当前版本会继续正常运行。", L"小猫光标 · 软件更新", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
                     } else g_app->updateTrayTip(L"猫猫光标 · 更新待重启");
                 } else if (g_app->updateInteractive.load()) {
                     if (result == catup::NoUpdate) {
                         std::wstring msg = L"当前已是最新版本 v" + std::wstring(catup::CURRENT_VERSION) + L"。";
-                        MessageBoxW(hwnd, msg.c_str(), L"小猫光标 · 软件更新", MB_OK | MB_ICONINFORMATION);
+                        MessageBoxW(hwnd, msg.c_str(), L"小猫光标 · 软件更新", MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
                     } else {
-                        MessageBoxW(hwnd, L"本次更新失败：当前线路不可用，或下载校验未通过。\n\n可以切换到“官方 GitHub”或“国内镜像 GitHub”重试。", L"小猫光标 · 软件更新", MB_OK | MB_ICONWARNING);
+                        MessageBoxW(hwnd, L"本次更新失败：当前线路不可用，或下载校验未通过。\n\n可以切换到“官方 GitHub”或“国内镜像 GitHub”重试。", L"小猫光标 · 软件更新", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
                     }
                 }
             }
