@@ -33,7 +33,9 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -66,6 +68,17 @@ constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT WM_APP_WAKE  = WM_APP + 4;
 constexpr UINT WM_APP_UPDATE = WM_APP + 5;
 constexpr UINT WM_APP_BRIDGE = WM_APP + 6;
+constexpr UINT_PTR IDT_HOTKEY_RELEASE = 3;
+constexpr UINT kHotkeyIdBase = 0x5100;
+constexpr int kHotkeyCount = 5;
+enum class HotkeyAction : int { HideCat = 0, Pause = 1, Pin = 2, Raising = 3, OpenPanel = 4 };
+constexpr const char* kHotkeyActionIds[kHotkeyCount] = {"hideCat", "pause", "pin", "raising", "panel"};
+constexpr const wchar_t* kHotkeyRegistryNames[kHotkeyCount] = {
+    L"HotkeyHideCat", L"HotkeyPause", L"HotkeyPin", L"HotkeyRaising", L"HotkeyOpenPanel",
+};
+#ifndef MOD_NOREPEAT
+#define MOD_NOREPEAT 0x4000
+#endif
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
@@ -2795,6 +2808,12 @@ struct App {
     bool textInputHidden = false;
     int textInputHideMode = 0; // 0 = semi-transparent (30%), 1 = completely hidden
     bool autoUpdateEnabled = true;
+    // Global shortcut bindings. "-" in a saved preference means "disabled".
+    std::array<std::string, kHotkeyCount> hotkeyBindings = {
+        "Ctrl+Alt+H", "Ctrl+Alt+P", "Ctrl+Alt+F", "Ctrl+Alt+R", "Ctrl+Alt+C",
+    };
+    std::array<bool, kHotkeyCount> hotkeyRegistered{};
+    bool hotkeyCaptureActive = false;
     std::atomic<bool> updateBusy{false};
     std::atomic<int> updateLastResult{-2}; // -2 idle, 0 no update, 1 ready, 2 failed
     std::atomic<bool> updateInteractive{false};
@@ -3009,6 +3028,17 @@ struct App {
         if (f >> coinCarrySetting && coinCarrySetting <= 1) {
             raiseXpCoinCarry = static_cast<unsigned>(coinCarrySetting);
         }
+        for (int i = 0; i < kHotkeyCount; ++i) {
+            std::string token;
+            if (!(f >> token)) break;
+            if (token == "-") {
+                hotkeyBindings[i].clear();
+            } else {
+                UINT mods = 0, vk = 0;
+                std::string canonical;
+                if (parseHotkeyBinding(token, mods, vk, &canonical)) hotkeyBindings[i] = canonical;
+            }
+        }
         return true;
     }
 
@@ -3035,11 +3065,14 @@ struct App {
           << raisePanelOpacity << "\n"
           << (autoHideTextInput ? 1 : 0) << "\n"
           << textInputHideMode << "\n"
-          << (autoUpdateEnabled ? 1 : 0) << "\n"
-          << static_cast<int>(cursorDirectionMode) << "\n"
-          << cursorOffsetX << "\n"
-          << cursorOffsetY << "\n"
-          << raiseXpCoinCarry << "\n";
+        << (autoUpdateEnabled ? 1 : 0) << "\n"
+        << static_cast<int>(cursorDirectionMode) << "\n"
+        << cursorOffsetX << "\n"
+        << cursorOffsetY << "\n"
+        << raiseXpCoinCarry << "\n";
+        for (const auto& binding : hotkeyBindings) {
+            f << (binding.empty() ? std::string("-") : binding) << "\n";
+        }
         f.flush();
         return f.good();
     }
@@ -3130,6 +3163,25 @@ struct App {
         if (!readDword(L"CursorPackVersion", v) || v < 1) {
             cursorStyle = cat::CursorStyle::LegacyPack;
         }
+        for (int i = 0; i < kHotkeyCount; ++i) {
+            DWORD sz = 0, tp = 0;
+            if (RegQueryValueExW(key, kHotkeyRegistryNames[i], nullptr, &tp, nullptr, &sz) != ERROR_SUCCESS ||
+                tp != REG_SZ || sz < sizeof(wchar_t) || sz > 1024) continue;
+            std::wstring value(static_cast<size_t>(sz / sizeof(wchar_t)), L'\0');
+            DWORD got = sz;
+            if (RegQueryValueExW(key, kHotkeyRegistryNames[i], nullptr, &tp,
+                                 reinterpret_cast<BYTE*>(value.data()), &got) != ERROR_SUCCESS) continue;
+            while (!value.empty() && value.back() == L'\0') value.pop_back();
+            const std::string utf8 = catbridge::wideToUtf8(value);
+            if (utf8.empty() || utf8 == "-") {
+                hotkeyBindings[i].clear();
+            } else {
+                UINT mods = 0, vk = 0;
+                std::string canonical;
+                if (parseHotkeyBinding(utf8, mods, vk, &canonical)) hotkeyBindings[i] = canonical;
+            }
+            anyLoaded = true;
+        }
         RegCloseKey(key);
         return anyLoaded;
     }
@@ -3179,6 +3231,16 @@ struct App {
         writeDword(L"RaisePanelOpacity", static_cast<DWORD>(raisePanelOpacity));
         writeDword(L"LongPressTime", 0u); // retired in 1.1.12
         writeDword(L"CursorPackVersion", 1u);
+        auto writeString = [&](const wchar_t* name, const std::wstring& value) {
+            if (RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
+                               static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) {
+                ok = false;
+            }
+        };
+        for (int i = 0; i < kHotkeyCount; ++i) {
+            std::wstring value = hotkeyBindings[i].empty() ? L"-" : catbridge::utf8ToWide(hotkeyBindings[i]);
+            writeString(kHotkeyRegistryNames[i], value);
+        }
         RegCloseKey(key);
         return ok;
     }
@@ -3367,6 +3429,170 @@ struct App {
         savePrefsToRegistry();
         saveRaiseProgressStore();
         saveCustomCatDesign();
+    }
+
+    static bool parseHotkeyBinding(const std::string& text, UINT& mods, UINT& vk,
+                                   std::string* canonical = nullptr) {
+        if (text.empty() || text.size() > 64) return false;
+        bool ctrl = false, alt = false, shift = false, haveKey = false;
+        std::string key;
+        size_t start = 0;
+        while (true) {
+            const size_t plus = text.find('+', start);
+            std::string token = text.substr(start, plus == std::string::npos ? std::string::npos : plus - start);
+            if (token.empty()) return false;
+            for (char& ch : token) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            if (token == "CTRL" || token == "CONTROL") {
+                if (ctrl) return false;
+                ctrl = true;
+            } else if (token == "ALT") {
+                if (alt) return false;
+                alt = true;
+            } else if (token == "SHIFT") {
+                if (shift) return false;
+                shift = true;
+            } else {
+                if (haveKey) return false;
+                if (token.size() == 1 &&
+                    ((token[0] >= 'A' && token[0] <= 'Z') || (token[0] >= '0' && token[0] <= '9'))) {
+                    key = token;
+                    haveKey = true;
+                } else if (token.size() >= 2 && token[0] == 'F') {
+                    int number = 0;
+                    for (size_t i = 1; i < token.size(); ++i) {
+                        if (token[i] < '0' || token[i] > '9') return false;
+                        number = number * 10 + (token[i] - '0');
+                        if (number > 24) return false;
+                    }
+                    if (number < 1) return false;
+                    key = token;
+                    haveKey = true;
+                } else {
+                    return false;
+                }
+            }
+            if (plus == std::string::npos) break;
+            start = plus + 1;
+        }
+        if (!haveKey || (!ctrl && !alt && !shift)) return false;
+        UINT m = 0;
+        if (ctrl) m |= MOD_CONTROL;
+        if (alt) m |= MOD_ALT;
+        if (shift) m |= MOD_SHIFT;
+        UINT v = 0;
+        if (key[0] == 'F' && key.size() > 1) {
+            const int number = std::atoi(key.c_str() + 1);
+            v = static_cast<UINT>(VK_F1 + number - 1);
+        } else {
+            v = static_cast<UINT>(key[0]);
+        }
+        mods = m;
+        vk = v;
+        if (canonical) {
+            std::string out;
+            if (ctrl) out += "Ctrl";
+            if (alt) {
+                if (!out.empty()) out += "+";
+                out += "Alt";
+            }
+            if (shift) {
+                if (!out.empty()) out += "+";
+                out += "Shift";
+            }
+            *canonical = out + "+" + key;
+        }
+        return true;
+    }
+
+    bool registerHotkeyAt(size_t index) {
+        if (index >= static_cast<size_t>(kHotkeyCount)) return false;
+        hotkeyRegistered[index] = false;
+        if (selfTest || closing || hotkeyCaptureActive || !msgHwnd) return false;
+        UINT mods = 0, vk = 0;
+        if (!parseHotkeyBinding(hotkeyBindings[index], mods, vk)) return false;
+        if (!RegisterHotKey(msgHwnd, kHotkeyIdBase + static_cast<UINT>(index), mods | MOD_NOREPEAT, vk)) return false;
+        hotkeyRegistered[index] = true;
+        return true;
+    }
+    void unregisterHotkeyAt(size_t index) {
+        if (index >= static_cast<size_t>(kHotkeyCount)) return;
+        if (msgHwnd) UnregisterHotKey(msgHwnd, kHotkeyIdBase + static_cast<UINT>(index));
+        hotkeyRegistered[index] = false;
+    }
+    void unregisterAllHotkeys() {
+        for (size_t i = 0; i < static_cast<size_t>(kHotkeyCount); ++i) unregisterHotkeyAt(i);
+    }
+    void registerAllHotkeys() {
+        for (size_t i = 0; i < static_cast<size_t>(kHotkeyCount); ++i) registerHotkeyAt(i);
+    }
+
+    void setHotkeyCapture(bool active) {
+        if (selfTest) return;
+        if (active) {
+            if (!hotkeyCaptureActive) {
+                unregisterAllHotkeys();
+                hotkeyCaptureActive = true;
+            }
+            if (msgHwnd) SetTimer(msgHwnd, IDT_HOTKEY_RELEASE, 60000, nullptr);
+        } else if (hotkeyCaptureActive) {
+            hotkeyCaptureActive = false;
+            if (msgHwnd) KillTimer(msgHwnd, IDT_HOTKEY_RELEASE);
+            registerAllHotkeys();
+        }
+    }
+
+    void changeHotkey(size_t index, const std::string& requested) {
+        if (index >= static_cast<size_t>(kHotkeyCount)) {
+            bridgeMessage = "无效的快捷键";
+            return;
+        }
+        const std::string previous = hotkeyBindings[index];
+        unregisterAllHotkeys();
+        if (hotkeyCaptureActive) {
+            hotkeyCaptureActive = false;
+            if (msgHwnd) KillTimer(msgHwnd, IDT_HOTKEY_RELEASE);
+        }
+        if (requested.empty()) {
+            hotkeyBindings[index].clear();
+            registerAllHotkeys();
+            savePrefs();
+            bridgeMessage = "快捷键已清除";
+            return;
+        }
+        UINT mods = 0, vk = 0;
+        std::string canonical;
+        if (!parseHotkeyBinding(requested, mods, vk, &canonical)) {
+            registerAllHotkeys();
+            bridgeMessage = "仅支持 Ctrl、Alt、Shift 搭配 A–Z、0–9 或 F1–F24";
+            return;
+        }
+        for (size_t i = 0; i < static_cast<size_t>(kHotkeyCount); ++i) {
+            if (i != index && hotkeyBindings[i] == canonical) {
+                registerAllHotkeys();
+                bridgeMessage = "该快捷键已被其他功能使用";
+                return;
+            }
+        }
+        hotkeyBindings[index] = canonical;
+        registerAllHotkeys();
+        if (!hotkeyRegistered[index]) {
+            hotkeyBindings[index] = previous;
+            registerAllHotkeys();
+            bridgeMessage = "快捷键已被其他程序占用";
+            return;
+        }
+        savePrefs();
+        bridgeMessage = "快捷键已保存";
+    }
+
+    void handleGlobalHotkey(WPARAM id) {
+        if (selfTest || closing || hotkeyCaptureActive) return;
+        const int index = static_cast<int>(id) - static_cast<int>(kHotkeyIdBase);
+        if (index < 0 || index >= kHotkeyCount) return;
+        static constexpr UINT commands[kHotkeyCount] = {
+            IDM_HIDE_CAT, IDM_TOGGLE, IDM_PIN_CAT, IDM_RAISE_TOGGLE, IDM_OPEN_PANEL,
+        };
+        if (msgHwnd) PostMessageW(msgHwnd, WM_COMMAND, MAKEWPARAM(commands[index], 0), 0);
     }
 
     void applyCaptureVisibility() {
@@ -3637,6 +3863,14 @@ struct App {
         o << ",\"raisePinnedTask\":" << raisePinnedTask;
         o << ",\"raisePanelOpacity\":" << raisePanelOpacity;
         o << ",\"autostart\":" << B(isAutoStartEnabled());
+        o << ",\"hotkeys\":{\"capturing\":" << B(hotkeyCaptureActive) << ",\"items\":[";
+        for (int i = 0; i < kHotkeyCount; ++i) {
+            if (i) o << ",";
+            o << "{\"id\":" << catbridge::jsonString(kHotkeyActionIds[i])
+              << ",\"binding\":" << catbridge::jsonString(hotkeyBindings[i])
+              << ",\"registered\":" << B(hotkeyRegistered[i]) << "}";
+        }
+        o << "]}";
 
         o << ",\"taskbar\":{\"ready\":" << B(taskbarTextReady);
         if (taskbarTextReady) {
@@ -3965,6 +4199,16 @@ struct App {
         } else if (name == "togglePause") {
             togglePause();
             bridgeMessage = userPaused ? "已暂停小猫光标" : "已恢复小猫光标";
+        } else if (name == "setHotkeyCapture") {
+            auto it = in.find("active");
+            setHotkeyCapture(it != in.end() && catbridge::jsonBool(it->second));
+        } else if (name == "setHotkey") {
+            auto binding = in.find("binding");
+            if (!intArg(iv) || iv < 0 || iv >= kHotkeyCount || binding == in.end()) {
+                bridgeMessage = "无效的快捷键";
+            } else {
+                changeHotkey(static_cast<size_t>(iv), binding->second);
+            }
         } else if (name == "checkUpdate") {
             catup::Route route = catup::Auto;
             if (in.count("route")) {
@@ -7186,8 +7430,11 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_app->addTrayIcon();
         return 0;
     }
-    switch (msg) {
-        case WM_APP_TRAY:
+switch (msg) {
+case WM_HOTKEY:
+    if (g_app) g_app->handleGlobalHotkey(wp);
+    return 0;
+case WM_APP_TRAY:
             if (g_app) {
                 if (lp == WM_LBUTTONDBLCLK) g_app->togglePause();
                 else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) g_app->showTrayMenu();
@@ -7247,11 +7494,13 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_app && wp == IDT_FULLSCREEN_CHECK) {
                 g_app->checkFullscreen();
                 g_app->refreshTaskbarText();
-            } else if (g_app && wp == IDT_TYPING_POLL) {
-                g_app->pollTypingActivity();
-                g_app->pollTextInputAutoHide();
-            }
-            return 0;
+    } else if (g_app && wp == IDT_TYPING_POLL) {
+        g_app->pollTypingActivity();
+        g_app->pollTextInputAutoHide();
+    } else if (g_app && wp == IDT_HOTKEY_RELEASE) {
+        g_app->setHotkeyCapture(false);
+    }
+    return 0;
         case WM_COMMAND:
             if (g_app) {
                 bool redrawNow = false;
@@ -7996,6 +8245,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->raiseXpCoinCarry = 1;
         wApp->raisePanelOpacity = 60;
         wApp->longPressTime = false;
+        wApp->hotkeyBindings = {"Ctrl+Shift+F9", "", "Alt+0", "Ctrl+Alt+Shift+R", "Ctrl+Alt+C"};
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
         CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
@@ -8024,7 +8274,8 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->raiseSpent != wApp->raiseSpent ||
             rFile->raiseTotalXp != wApp->raiseTotalXp ||
             rFile->raiseXpCoinCarry != wApp->raiseXpCoinCarry ||
-            rFile->raisePanelOpacity != wApp->raisePanelOpacity) {
+            rFile->raisePanelOpacity != wApp->raisePanelOpacity ||
+            rFile->hotkeyBindings != wApp->hotkeyBindings) {
             prefsOk = false;
         }
         DeleteFileW(tmpPref.c_str());
@@ -8054,7 +8305,8 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->raiseSpent != wApp->raiseSpent ||
             rReg->raiseTotalXp != wApp->raiseTotalXp ||
             rReg->raiseXpCoinCarry != wApp->raiseXpCoinCarry ||
-            rReg->raisePanelOpacity != wApp->raisePanelOpacity) {
+            rReg->raisePanelOpacity != wApp->raisePanelOpacity ||
+            rReg->hotkeyBindings != wApp->hotkeyBindings) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
@@ -9044,6 +9296,35 @@ int runSelfTest(HINSTANCE hInst) {
         app.raiseSpent = 0; app.raiseTotalXp = 0;
     }
 
+    bool hotkeysOk = true;
+    {
+        UINT mods = 0, vk = 0;
+        std::string canonical;
+        if (!App::parseHotkeyBinding("shift+ctrl+h", mods, vk, &canonical) ||
+            canonical != "Ctrl+Shift+H" || mods != (MOD_CONTROL | MOD_SHIFT) || vk != 'H') hotkeysOk = false;
+        if (!App::parseHotkeyBinding("alt+f24", mods, vk, &canonical) ||
+            canonical != "Alt+F24" || mods != MOD_ALT || vk != VK_F24) hotkeysOk = false;
+        if (!App::parseHotkeyBinding("Ctrl+Alt+0", mods, vk, &canonical) ||
+            canonical != "Ctrl+Alt+0" || mods != (MOD_CONTROL | MOD_ALT) || vk != '0') hotkeysOk = false;
+        if (App::parseHotkeyBinding("H", mods, vk, &canonical) ||
+            App::parseHotkeyBinding("Ctrl", mods, vk, &canonical) ||
+            App::parseHotkeyBinding("Ctrl+Alt+Space", mods, vk, &canonical) ||
+            App::parseHotkeyBinding("Ctrl+Alt+F25", mods, vk, &canonical) ||
+            App::parseHotkeyBinding("Win+Alt+H", mods, vk, &canonical)) hotkeysOk = false;
+        auto h = std::make_unique<App>();
+        h->selfTest = true;
+        if (h->hotkeyBindings[0] != "Ctrl+Alt+H" || h->hotkeyBindings[1] != "Ctrl+Alt+P" ||
+            h->hotkeyBindings[2] != "Ctrl+Alt+F" || h->hotkeyBindings[3] != "Ctrl+Alt+R" ||
+            h->hotkeyBindings[4] != "Ctrl+Alt+C") hotkeysOk = false;
+        h->changeHotkey(0, "Ctrl+Alt+P");
+        if (h->hotkeyBindings[0] != "Ctrl+Alt+H" || h->bridgeMessage != "该快捷键已被其他功能使用") hotkeysOk = false;
+        h->changeHotkey(1, "");
+        if (!h->hotkeyBindings[1].empty() || h->bridgeMessage != "快捷键已清除") hotkeysOk = false;
+        h->changeHotkey(2, "Alt+Space");
+        if (h->hotkeyBindings[2] != "Ctrl+Alt+F" ||
+            h->bridgeMessage != "仅支持 Ctrl、Alt、Shift 搭配 A–Z、0–9 或 F1–F24") hotkeysOk = false;
+    }
+
     bool hideCatOk = true;
     {
         app.renderFrame(t);
@@ -9241,6 +9522,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " fonts_loaded=" << loadedBundledFonts
         << " taskbar_text_ok=" << (taskbarTextOk ? "true" : "false")
         << " raising_ok=" << (raisingOk ? "true" : "false")
+        << " hotkeys_ok=" << (hotkeysOk ? "true" : "false")
         << " workshop_ok=" << (workshopOk ? "true" : "false")
         << " image_recog_ok=" << (imageRecogOk ? "true" : "false")
         << " hide_cat_ok=" << (hideCatOk ? "true" : "false")
@@ -9259,7 +9541,7 @@ int runSelfTest(HINSTANCE hInst) {
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
         !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !pinOk || !timeOk ||
-        !fontsOk || !taskbarTextOk || !raisingOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
+        !fontsOk || !taskbarTextOk || !raisingOk || !hotkeysOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
         !cursorDirectionOk || !cursorLiveFollowOk || !restFacingOk || !cursorOffsetOk ||
         !musicNodOk || !sleepControlOk || !newMotionOk || !textAutoHideOk || !trayMenuOk) return 3;
     return 0;
@@ -9449,6 +9731,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         return 1;
     }
     app.applyCaptureVisibility();
+    app.registerAllHotkeys();
 
     // Custom taskbar text widget (own switch, text, style and file).
     std::wstring taskbarTextDataPath = getExeDir() + L"\\taskbar-text.txt";
@@ -9572,6 +9855,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // Clean teardown & restore cursor
     app.updateRaiseClock(true);
     app.closing = true;
+    app.unregisterAllHotkeys();
+    KillTimer(app.msgHwnd, IDT_HOTKEY_RELEASE);
     app.bridgeStopping.store(true, std::memory_order_release);
     app.controlBridge.stop();
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
