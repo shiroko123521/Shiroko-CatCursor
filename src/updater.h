@@ -17,10 +17,11 @@
 
 namespace catup {
 inline thread_local long rsaDebugStatus = 0;
-inline constexpr wchar_t CURRENT_VERSION[] = L"1.1.1";
+inline constexpr wchar_t CURRENT_VERSION[] = L"1.1.3";
 inline constexpr wchar_t OWNER_REPO[] = L"shiroko123521/Shiroko-CatCursor";
 enum Route { Official = 0, Mirror = 1, Auto = 2 };
 enum Result { NoUpdate = 0, Ready = 1, Failed = 2 };
+inline std::atomic<int> gProgress{-1};
 
 struct Manifest {
     std::wstring version, filename;
@@ -156,7 +157,8 @@ inline bool parseAndVerify(const std::string& raw, Manifest& m, std::wstring& ou
     return validVersion(m.version) && validFilename(m.filename);
 }
 
-inline bool httpGet(const std::wstring& url, std::string* textOut, const std::wstring& dest, size_t maxBytes = 0) {
+inline bool httpGet(const std::wstring& url, std::string* textOut, const std::wstring& dest, size_t maxBytes = 0,
+                    unsigned long long expectedBytes = 0, int progressBase = -1, int progressSpan = 0) {
     if (url.size() >= 2048) return false;
     HINTERNET session = WinHttpOpen(L"CatCursor-Updater/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) return false;
@@ -176,10 +178,19 @@ inline bool httpGet(const std::wstring& url, std::string* textOut, const std::ws
     if (ok && (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sl, WINHTTP_NO_HEADER_INDEX) || status != 200)) ok = false;
     if (ok && sink) { std::error_code ec; if (!dest.empty()) std::filesystem::create_directories(std::filesystem::path(dest).parent_path(), ec); out.open(std::filesystem::path(dest), std::ios::binary | std::ios::trunc); if (!out) ok = false; }
     std::string text; char buf[65536];
+    unsigned long long written = 0;
     while (ok) {
         DWORD got = 0; if (!WinHttpReadData(req, buf, sizeof(buf), &got)) { ok = false; break; }
         if (!got) break;
-        if (sink) { out.write(buf, got); if (!out) ok = false; }
+        if (sink) {
+            out.write(buf, got); if (!out) ok = false;
+            written += static_cast<unsigned long long>(got);
+            if (expectedBytes > 0 && progressBase >= 0 && progressSpan > 0) {
+                double ratio = static_cast<double>(std::min<unsigned long long>(written, expectedBytes)) /
+                               static_cast<double>(expectedBytes);
+                gProgress.store(progressBase + static_cast<int>(ratio * progressSpan));
+            }
+        }
         else { if (text.size() + got > 131072) { ok = false; break; } text.append(buf, got); }
     }
     if (sink) out.close(); if (req) WinHttpCloseHandle(req); if (conn) WinHttpCloseHandle(conn); if (session) WinHttpCloseHandle(session);
@@ -213,25 +224,28 @@ inline std::wstring updateBaseDir() {
 
 inline Outcome performUpdate(Route route) {
     Outcome oc; Manifest man; bool found = false;
+    gProgress.store(1);
     for (const auto& url : manifestUrls(route)) {
         std::string raw; if (!httpGet(url, &raw, L"") || raw.empty()) continue;
         Manifest m; std::wstring v; if (!parseAndVerify(raw, m, v)) continue;
-        if (!isNewer(v)) { oc.result = NoUpdate; oc.version = v; return oc; }
+        if (!isNewer(v)) { oc.result = NoUpdate; oc.version = v; gProgress.store(100); return oc; }
         man = m; found = true; break;
     }
-    if (!found) return oc;
+    if (!found) { gProgress.store(-1); return oc; }
+    gProgress.store(15);
     std::wstring base = updateBaseDir(); if (base.empty()) return oc;
     std::error_code ec; std::filesystem::create_directories(std::filesystem::path(base), ec);
     std::wstring zipPath = base + L"\\" + man.filename + L".part", goodZip;
     for (const auto& url : downloadUrls(route, man)) {
         DeleteFileW(zipPath.c_str());
-        if (!httpGet(url, nullptr, zipPath)) continue;
+        if (!httpGet(url, nullptr, zipPath, 0, man.size, 20, 70)) continue;
         WIN32_FILE_ATTRIBUTE_DATA fa{}; if (!GetFileAttributesExW(zipPath.c_str(), GetFileExInfoStandard, &fa)) continue;
         unsigned long long size = (static_cast<unsigned long long>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
         std::string digest; if (size != man.size || !sha256File(zipPath, digest) || digest != man.sha256) continue;
-        goodZip = zipPath; break;
+        goodZip = zipPath; gProgress.store(92); break;
     }
-    if (goodZip.empty()) { DeleteFileW(zipPath.c_str()); return oc; }
+    if (goodZip.empty()) { DeleteFileW(zipPath.c_str()); gProgress.store(-1); return oc; }
+    gProgress.store(95);
     std::wstring stage = base + L"\\v" + man.version;
     std::filesystem::remove_all(std::filesystem::path(stage), ec); std::filesystem::create_directories(std::filesystem::path(stage), ec);
     wchar_t sys[MAX_PATH * 2]{}; GetSystemDirectoryW(sys, static_cast<UINT>(std::size(sys)));
@@ -241,12 +255,14 @@ inline Outcome performUpdate(Route route) {
     STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, cmdbuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return oc;
     WaitForSingleObject(pi.hProcess, 120000); DWORD exitCode = 1; GetExitCodeProcess(pi.hProcess, &exitCode); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-    if (exitCode != 0) return oc;
+    if (exitCode != 0) { gProgress.store(-1); return oc; }
+    gProgress.store(98);
     std::wstring exe;
     for (auto& e : std::filesystem::recursive_directory_iterator(stage, std::filesystem::directory_options::skip_permission_denied, ec)) {
         if (e.is_regular_file(ec) && _wcsicmp(e.path().filename().c_str(), L"CatCursor.exe") == 0) { exe = e.path().wstring(); break; }
     }
-    if (exe.empty()) return oc;
+    if (exe.empty()) { gProgress.store(-1); return oc; }
+    gProgress.store(100);
     oc.result = Ready; oc.version = man.version; oc.exePath = exe; return oc;
 }
 } // namespace catup

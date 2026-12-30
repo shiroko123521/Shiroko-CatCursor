@@ -25,7 +25,7 @@ if errorlevel 1 exit /b 1
 cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNDEBUG ^
   /Fo"$buildDir\main.obj" /Fe"$projDir\CatCursor.exe" ^
   "$projDir\src\main.cpp" "$buildDir\resource.res" ^
-  /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF /MANIFEST:NO gdiplus.lib winhttp.lib bcrypt.lib
+  /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF /MANIFEST:NO gdiplus.lib winhttp.lib bcrypt.lib ws2_32.lib
 "@ | Set-Content -Path $bat -Encoding ASCII
 
     cmd /c "`"$bat`""
@@ -49,7 +49,7 @@ cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICOD
     if ($LASTEXITCODE -ne 0) { throw "windres failed with exit code $LASTEXITCODE" }
     # GCC's MinGW runtime auto-links its own default-manifest.o (asInvoker). 
     # Put an empty MANIFEST-neutral object in a -B prefix directory so our
-    # app.manifest (asInvoker, for HKCU Run auto-start) is embedded through resource.rc.
+    # app.manifest (requireAdministrator: every launch requests elevation) is embedded through resource.rc.
     $manifestStub = Join-Path $buildDir "manifest-stub.c"
     "void catcursor_manifest_anchor(void) {}" | Set-Content -Path $manifestStub -Encoding ASCII
     & (Join-Path $mingwBin "g++.exe") -c $manifestStub -o (Join-Path $buildDir "default-manifest.o")
@@ -59,7 +59,7 @@ cl.exe /nologo /std:c++20 /EHsc /O2 /Oi /Ot /GL /fp:fast /MT /utf-8 /W4 /DUNICOD
       -I (Join-Path $projDir "src") (Join-Path $projDir "src\main.cpp") $res `
       -B $gccPrefix `
       -o (Join-Path $projDir "CatCursor.exe") `
-      -luser32 -lgdi32 -lshell32 -lpsapi -ladvapi32 -ldwmapi -lole32 -luuid -luxtheme -lcomdlg32 -lgdiplus -lwinhttp -lbcrypt `
+      -luser32 -lgdi32 -lshell32 -lpsapi -ladvapi32 -ldwmapi -lole32 -luuid -luxtheme -lcomdlg32 -lgdiplus -lwinhttp -lbcrypt -lws2_32 `
       -static -static-libgcc -static-libstdc++ -s
     if ($LASTEXITCODE -ne 0) { throw "MinGW build failed with exit code $LASTEXITCODE" }
 }

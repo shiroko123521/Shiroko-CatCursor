@@ -8,6 +8,8 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <commdlg.h>
 #include <objidl.h>
@@ -25,6 +27,7 @@
 #include "taskbar_helpers.h"
 #include "audio_nod.h"
 #include "updater.h"
+#include "control_bridge.h"
 #if defined(_MSC_VER)
 #pragma comment(lib, "gdiplus.lib")
 #endif
@@ -35,10 +38,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "user32.lib")
@@ -49,6 +55,7 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 namespace {
 
@@ -58,6 +65,7 @@ constexpr UINT WM_APP_MOUSE = WM_APP + 2;
 constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT WM_APP_WAKE  = WM_APP + 4;
 constexpr UINT WM_APP_UPDATE = WM_APP + 5;
+constexpr UINT WM_APP_BRIDGE = WM_APP + 6;
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
@@ -100,6 +108,7 @@ constexpr UINT IDM_TEXT_INPUT_FULL_HIDE = 1068;
 constexpr UINT IDM_UPDATE_OFFICIAL = 1070;
 constexpr UINT IDM_UPDATE_MIRROR = 1071;
 constexpr UINT IDM_AUTO_UPDATE = 1072;
+constexpr UINT IDM_OPEN_PANEL          = 1069;
 constexpr UINT IDM_TASKBAR_TEXT_VISIBLE       = 1160;
 constexpr UINT IDM_TASKBAR_TEXT_LOCKED        = 1161;
 constexpr UINT IDM_TASKBAR_TEXT_EDIT          = 1162;
@@ -124,6 +133,7 @@ constexpr UINT IDM_CAT_OPACITY_BASE           = 1340;
 constexpr int kCatOpacityValues[]             = {100, 90, 80, 70, 60, 50, 40, 30, 20, 10};
 constexpr int kRaiseMaxLevel                  = 80;
 constexpr int kRaiseBaseNeed                  = 50;
+constexpr int kRaiseLevelNeedStep             = 6;
 constexpr UINT IDM_RAISE_TOGGLE               = 1350;
 constexpr UINT IDM_RAISE_FEED_BASE            = 1360;
 constexpr UINT IDM_RAISE_PANEL_OPACITY_BASE   = 1380;
@@ -131,6 +141,7 @@ constexpr UINT IDM_RAISE_ACHIEVEMENT_BASE     = 1400;
 constexpr UINT IDM_RAISE_DAILY_BASE           = 1420;
 constexpr UINT IDM_RAISE_BACKUP               = 1430;
 constexpr UINT IDM_RAISE_RESTORE              = 1431;
+constexpr UINT IDM_RAISE_PIN_BASE             = 1440; // 1440 = none, +1.. = kRaiseDailyTasks index
 constexpr int kRaisePanelOpacityValues[]      = {100, 80, 60, 40, 20}; // 100 = opaque, default 80
 bool isRaisePanelOpacityOption(int value) {
     for (int option : kRaisePanelOpacityValues) {
@@ -148,10 +159,11 @@ struct RaiseProgress {
 unsigned long long raiseNeedForLevel(int level) {
     if (level < 1) level = 1;
     if (level > kRaiseMaxLevel) level = kRaiseMaxLevel;
-    unsigned long long need = kRaiseBaseNeed;
-    for (int i = 1; i < level; ++i)
-        need = static_cast<unsigned long long>(std::llround(static_cast<double>(need) * 1.15));
-    return need;
+    // Gentle linear growth: Lv.80 costs 524 XP and reaching Lv.80 takes 22,436
+    // total XP. At the intended daily pace (~375 XP/day) that is about 60 days.
+    return static_cast<unsigned long long>(kRaiseBaseNeed) +
+           static_cast<unsigned long long>(kRaiseLevelNeedStep) *
+               static_cast<unsigned long long>(level - 1);
 }
 
 RaiseProgress raiseProgressFor(unsigned long long totalXp) {
@@ -165,6 +177,12 @@ RaiseProgress raiseProgressFor(unsigned long long totalXp) {
     p.need = raiseNeedForLevel(p.level);
     p.exp = (p.level >= kRaiseMaxLevel) ? p.need : std::min(totalXp, p.need);
     return p;
+}
+
+unsigned long long raiseTotalXpForMaxLevel() {
+    unsigned long long total = 0;
+    for (int lv = 1; lv < kRaiseMaxLevel; ++lv) total += raiseNeedForLevel(lv);
+    return total;
 }
 
 struct RaiseFood {
@@ -212,6 +230,8 @@ constexpr RaiseDailyDef kRaiseDailyTasks[] = {
     {L"今日投喂 1 次", 0, 1, 5},
     {L"今日投喂 3 次", 0, 3, 15},
     {L"今日陪伴 30 分钟", 1, 1800000ULL, 20},
+    {L"今日投喂 5 次", 0, 5, 30},
+    {L"今日陪伴 60 分钟", 1, 3600000ULL, 40},
 };
 
 // 16x16 hand-drawn pixel-art food icons. Fully transparent pixels use a zero ARGB quad;
@@ -1240,10 +1260,46 @@ public:
     bool italic() const { return state_.italic; }
 
     void toggleVisible() { state_.visible = !state_.visible; save(); }
+    void setVisible(bool value) {
+        if (state_.visible == value) return;
+        state_.visible = value;
+        save();
+    }
     void toggleLocked() {
         if (!state_.locked) captureCurrentOffset();
         state_.locked = !state_.locked;
         applyHitTestStyle();
+        save();
+    }
+    void setLocked(bool value) {
+        if (state_.locked == value) return;
+        if (value) captureCurrentOffset();
+        state_.locked = value;
+        applyHitTestStyle();
+        save();
+    }
+    void setText(const std::wstring& raw) {
+        std::wstring value = raw;
+        for (auto& c : value) {
+            if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+        }
+        while (!value.empty() && value.back() == L' ') value.pop_back();
+        while (!value.empty() && value.front() == L' ') value.erase(value.begin());
+        if (value.empty()) value = TaskbarTextState{}.text;
+        if (value.size() > 80) value.resize(80);
+        if (value == state_.text) return;
+        state_.text = value;
+        save();
+    }
+    void setFont(const std::wstring& face, double pt, bool bold, bool italic) {
+        std::wstring nextFace = face.empty() ? std::wstring(L"Microsoft YaHei UI") : face;
+        double nextPt = std::clamp(pt, 6.0, 30.0);
+        if (nextFace == state_.fontFace && std::fabs(nextPt - state_.fontPt) < 0.01 &&
+            bold == state_.bold && italic == state_.italic) return;
+        state_.fontFace = nextFace;
+        state_.fontPt = nextPt;
+        state_.bold = bold;
+        state_.italic = italic;
         save();
     }
     void toggleOutlineWhite() { state_.outlineWhite = !state_.outlineWhite; save(); }
@@ -1896,14 +1952,21 @@ void hideTrayIconInOverflow() {
     if (thread) CloseHandle(thread);
 }
 
-// ---- Auto-start (per-user HKCU Run key, kept in sync with Task Manager's
-// "Startup apps" list through the standard StartupApproved\Run state) ----
+// ---- Auto-start ------------------------------------------------------------
+// This process requires elevation (requireAdministrator). A HKCU Run entry
+// cannot elevate silently at sign-in, so auto-start is a per-user Task
+// Scheduler logon task with HighestAvailable run level. The app is itself
+// elevated and therefore can create/replace/delete that task. Legacy Run
+// entries are migrated once and then removed so Windows never tries to elevate
+// through Run and shows no secondary/blocked startup item.
 constexpr wchar_t kRunKey[]   = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"CatCursor";
 constexpr wchar_t kStartupApprovedRunKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
-
-std::wstring autoStartCommand() { return L"\"" + getExePath() + L"\""; }
+constexpr wchar_t kAutoStartTaskName[] = L"CatCursor";
+constexpr wchar_t kAutoStartTaskArg[] = L"--task";
+std::atomic<int> g_autoStartTaskState{-1}; // -1 unknown, 0 off, 1 on
+bool g_autoStartTestMode = false;          // set by hidden integration-test hook
 
 bool readAutoStartCommand(std::wstring& command) {
     wchar_t buf[MAX_PATH * 4]{};
@@ -1929,83 +1992,212 @@ bool readStartupApprovedDisabled(bool& disabled) {
     return true;
 }
 
-bool writeStartupApproved(bool enabled) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kStartupApprovedRunKey, 0, nullptr, 0,
-                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+bool runSchtasks(const std::wstring& arguments, DWORD& exitCode) {
+    exitCode = 1;
+    wchar_t systemDir[MAX_PATH]{};
+    UINT n = GetSystemDirectoryW(systemDir, static_cast<UINT>(std::size(systemDir)));
+    if (!n || n >= std::size(systemDir)) return false;
+    const std::wstring exe = std::wstring(systemDir, n) + L"\\schtasks.exe";
+    const std::wstring cmd = L"\"" + exe + L"\" " + arguments;
+    std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
+    mutableCmd.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi))
         return false;
-    BYTE data[12]{};
-    data[0] = enabled ? 2 : 3;
-    if (!enabled) {
-        FILETIME ft{};
-        GetSystemTimeAsFileTime(&ft);
-        std::memcpy(data + 4, &ft, sizeof(ft));
+    const DWORD wait = WaitForSingleObject(pi.hProcess, 15000);
+    if (wait == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
     }
-    LSTATUS st = RegSetValueExW(key, kRunValue, 0, REG_BINARY, data, sizeof(data));
-    RegCloseKey(key);
-    return st == ERROR_SUCCESS;
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    exitCode = code;
+    return wait != WAIT_TIMEOUT;
 }
 
-// Enabled only if the Run entry exists AND points at this exe (handles moved folders).
-bool isAutoStartEnabled() {
-    std::wstring command;
-    if (!readAutoStartCommand(command) || _wcsicmp(command.c_str(), autoStartCommand().c_str()) != 0)
+bool autoStartTaskExists() {
+    DWORD code = 1;
+    const std::wstring args = L"/Query /TN \"" + std::wstring(kAutoStartTaskName) + L"\"";
+    if (!runSchtasks(args, code)) return false;
+    return code == 0;
+}
+
+bool deleteAutoStartTask() {
+    DWORD code = 1;
+    const std::wstring args = L"/Delete /TN \"" + std::wstring(kAutoStartTaskName) + L"\" /F";
+    if (!runSchtasks(args, code)) return false;
+    if (code == 0) return true;
+    return !autoStartTaskExists();
+}
+
+std::wstring currentUserAccountName() {
+    wchar_t user[256]{};
+    DWORD userLen = static_cast<DWORD>(std::size(user));
+    if (!GetUserNameW(user, &userLen)) return {};
+    wchar_t domain[256]{};
+    DWORD domainLen = GetEnvironmentVariableW(L"USERDOMAIN", domain, static_cast<DWORD>(std::size(domain)));
+    if (domainLen > 0 && domainLen < std::size(domain))
+        return std::wstring(domain, domainLen) + L"\\" + user;
+    return user;
+}
+
+std::wstring xmlEscapeText(const std::wstring& input) {
+    std::wstring out;
+    out.reserve(input.size() + 16);
+    for (wchar_t ch : input) {
+        switch (ch) {
+            case L'&': out += L"&amp;"; break;
+            case L'<': out += L"&lt;"; break;
+            case L'>': out += L"&gt;"; break;
+            case L'"': out += L"&quot;"; break;
+            case L'\'': out += L"&apos;"; break;
+            default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+std::wstring buildAutoStartTaskXml(const std::wstring& exePath, const std::wstring& user) {
+    const std::wstring xUser = xmlEscapeText(user);
+    const std::wstring xExe = xmlEscapeText(exePath);
+    std::wostringstream xml;
+    xml << L"\uFEFF<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"
+        << L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+        << L"  <RegistrationInfo>\n"
+        << L"    <Description>CatCursor cat pointer</Description>\n"
+        << L"  </RegistrationInfo>\n"
+        << L"  <Principals>\n"
+        << L"    <Principal id=\"Author\">\n"
+        << L"      <UserId>" << xUser << L"</UserId>\n"
+        << L"      <LogonType>InteractiveToken</LogonType>\n"
+        << L"      <RunLevel>HighestAvailable</RunLevel>\n"
+        << L"    </Principal>\n"
+        << L"  </Principals>\n"
+        << L"  <Settings>\n"
+        << L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        << L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        << L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        << L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        << L"    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        << L"    <IdleSettings>\n"
+        << L"      <StopOnIdleEnd>true</StopOnIdleEnd>\n"
+        << L"      <RestartOnIdle>false</RestartOnIdle>\n"
+        << L"    </IdleSettings>\n"
+        << L"  </Settings>\n"
+        << L"  <Triggers>\n"
+        << L"    <LogonTrigger>\n"
+        << L"      <UserId>" << xUser << L"</UserId>\n"
+        << L"    </LogonTrigger>\n"
+        << L"  </Triggers>\n"
+        << L"  <Actions Context=\"Author\">\n"
+        << L"    <Exec>\n"
+        << L"      <Command>" << xExe << L"</Command>\n"
+        << L"      <Arguments>" << kAutoStartTaskArg << L"</Arguments>\n"
+        << L"    </Exec>\n"
+        << L"  </Actions>\n"
+        << L"</Task>\n";
+    return xml.str();
+}
+
+bool installAutoStartTask() {
+    const std::wstring user = currentUserAccountName();
+    if (user.empty()) return false;
+    wchar_t tempDir[MAX_PATH]{};
+    const DWORD tempLen = GetTempPathW(static_cast<DWORD>(std::size(tempDir)), tempDir);
+    if (!tempLen || tempLen >= std::size(tempDir)) return false;
+    const std::wstring xmlPath = std::wstring(tempDir, tempLen) + L"CatCursor-startup-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L".xml";
+    const std::wstring xml = buildAutoStartTaskXml(getExePath(), user);
+    HANDLE file = CreateFileW(xmlPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const DWORD bytes = static_cast<DWORD>(xml.size() * sizeof(wchar_t));
+    DWORD written = 0;
+    const BOOL wrote = WriteFile(file, xml.data(), bytes, &written, nullptr);
+    CloseHandle(file);
+    if (!wrote || written != bytes) {
+        DeleteFileW(xmlPath.c_str());
         return false;
-    bool disabled = false;
-    if (readStartupApprovedDisabled(disabled) && disabled) return false;
-    return true;
+    }
+    DWORD code = 1;
+    const std::wstring args = L"/Create /TN \"" + std::wstring(kAutoStartTaskName) +
+        L"\" /XML \"" + xmlPath + L"\" /F";
+    const bool ran = runSchtasks(args, code);
+    DeleteFileW(xmlPath.c_str());
+    return ran && code == 0;
+}
+
+void removeLegacyAutoStartEntries() {
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kRunValue);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kStartupApprovedRunKey, kRunValue);
+}
+
+bool isAutoStartEnabled() {
+    if (g_autoStartTestMode) return g_autoStartTaskState.load(std::memory_order_relaxed) == 1;
+    int cached = g_autoStartTaskState.load(std::memory_order_relaxed);
+    if (cached < 0) {
+        cached = autoStartTaskExists() ? 1 : 0;
+        g_autoStartTaskState.store(cached, std::memory_order_relaxed);
+    }
+    return cached == 1;
 }
 
 bool setAutoStart(bool enable) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
-        return false;
-    LSTATUS st = ERROR_SUCCESS;
-    if (enable) {
-        std::wstring cmd = autoStartCommand();
-        st = RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
-                            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-        if (st == ERROR_SUCCESS && !writeStartupApproved(true)) {
-            // Do not leave a half-enabled entry behind if the approval state
-            // cannot be updated.
-            RegDeleteValueW(key, kRunValue);
-            st = ERROR_WRITE_FAULT;
-        }
-    } else {
-        // Unlike the old implementation, keep the Run entry (so Task Manager's
-        // Startup apps list still shows CatCursor) and mark it disabled through
-        // the same StartupApproved mechanism Task Manager writes.
-        if (!writeStartupApproved(false)) {
-            // Safe fallback: make sure it cannot start if approval was not writable.
-            LSTATUS ds = RegDeleteValueW(key, kRunValue);
-            if (ds != ERROR_SUCCESS && ds != ERROR_FILE_NOT_FOUND) st = ds;
-        }
+    if (g_autoStartTestMode) {
+        g_autoStartTaskState.store(enable ? 1 : 0, std::memory_order_relaxed);
+        return true;
     }
-    RegCloseKey(key);
-    return st == ERROR_SUCCESS;
+    const bool ok = enable ? installAutoStartTask() : deleteAutoStartTask();
+    if (ok) {
+        removeLegacyAutoStartEntries();
+        g_autoStartTaskState.store(enable ? 1 : 0, std::memory_order_relaxed);
+    }
+    return ok;
 }
 
-// On startup, put this exe into Task Manager's Startup apps list with the
-// current enabled/disabled state. If the user had enabled auto-start in an
-// older folder, the Run command is refreshed to the current exe path and stays
-// enabled. If it was disabled (or never enabled), a disabled entry is
-// registered so Task Manager can toggle it later; it will not auto-run yet.
+// Migrate the old HKCU Run choice to a highest-privilege logon task once, then
+// keep the task path in sync with this exe. A task that already exists with no
+// legacy Run entry means auto-start was enabled by a previous task-based build.
 void syncAutoStartRegistration() {
-    std::wstring existing;
-    bool hadRun = readAutoStartCommand(existing);
-    bool approvedDisabled = false;
-    bool hadApproval = readStartupApprovedDisabled(approvedDisabled);
-    bool enabled = hadRun && !existing.empty() && !(hadApproval && approvedDisabled);
-
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0,
-                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+    if (g_autoStartTestMode) {
+        if (g_autoStartTaskState.load(std::memory_order_relaxed) < 0)
+            g_autoStartTaskState.store(0, std::memory_order_relaxed);
         return;
-    std::wstring cmd = autoStartCommand();
-    LSTATUS st = RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
-                                static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
-    if (st == ERROR_SUCCESS) writeStartupApproved(enabled);
+    }
+    std::wstring existing;
+    const bool hadRun = readAutoStartCommand(existing);
+    if (hadRun) {
+        bool disabled = false;
+        const bool hadApproval = readStartupApprovedDisabled(disabled);
+        const bool legacyEnabled = !existing.empty() && !(hadApproval && disabled);
+        if (legacyEnabled) {
+            if (installAutoStartTask()) {
+                removeLegacyAutoStartEntries();
+                g_autoStartTaskState.store(1, std::memory_order_relaxed);
+            } else {
+                g_autoStartTaskState.store(autoStartTaskExists() ? 1 : 0, std::memory_order_relaxed);
+            }
+        } else {
+            const bool removed = deleteAutoStartTask();
+            removeLegacyAutoStartEntries();
+            g_autoStartTaskState.store(removed ? 0 : (autoStartTaskExists() ? 1 : 0),
+                                       std::memory_order_relaxed);
+        }
+        return;
+    }
+    if (autoStartTaskExists()) {
+        if (installAutoStartTask()) g_autoStartTaskState.store(1, std::memory_order_relaxed);
+        else g_autoStartTaskState.store(0, std::memory_order_relaxed);
+    } else {
+        g_autoStartTaskState.store(0, std::memory_order_relaxed);
+    }
 }
 
 std::wstring activeEventName(DWORD pid) {
@@ -2455,6 +2647,11 @@ struct App* g_app = nullptr;
 UINT runGlassTrayPanel(App* app, HMENU root);
 void runCreativeWorkshop(App* app);
 
+struct BridgeRequest {
+    std::string method, path, body, response;
+    HANDLE done = nullptr;
+};
+
 struct App {
     HINSTANCE hInst = nullptr;
     HWND msgHwnd = nullptr;
@@ -2477,6 +2674,10 @@ struct App {
     cat::YarnBall yarn;
     TaskbarTextWidget taskbarText;
     bool taskbarTextReady = false;
+    catbridge::Server controlBridge;
+    std::string bridgeToken;
+    std::string bridgeMessage;
+    std::atomic<bool> bridgeStopping{false};
 
     MouseRing mouseRing;
 
@@ -2496,11 +2697,13 @@ struct App {
     int cursorOffsetY = 0; // ManualXY: signed vertical offset in DIP (+ = down)
     int catOpacity = 100; // 10..100 percent, applied to the cat layer only
     bool raisingEnabled = false; // "养成模式": accrues time, money, feeding and affinity while on
-    unsigned long long raiseActiveMs = 0;   // accumulated active-mode wall time
-    unsigned long long raiseLastWallMs = 0; // system-wall anchor while enabled
+    unsigned long long raiseActiveMs = 0;   // accumulated awake running time while enabled
+    unsigned long long raiseLastWallMs = 0; // persisted system-wall timestamp for diagnostics
+    unsigned long long raiseLastAwakeMs = 0; // session-only awake-time anchor (never persisted)
     unsigned long long raiseSavedWallMs = 0;
     unsigned long long raiseSpent = 0;      // yuan spent on food
     unsigned long long raiseTotalXp = 0;    // total affection experience earned
+    unsigned raiseXpCoinCarry = 0;          // leftover 1 XP from 0.5 coins/XP overflow conversion
     unsigned long long raiseBonusMoney = 0; // achievement / daily task rewards
     unsigned long long raiseFeedTotal = 0;
     unsigned long long raiseFoodCounts[8]{};
@@ -2509,6 +2712,7 @@ struct App {
     unsigned raiseDailyFeedCount = 0;
     unsigned raiseDailyMask = 0;
     unsigned raiseDailyDay = 0;
+    int raisePinnedTask = -1;               // daily task pinned in the tray + desktop panel; -1 = none
     int raisePanelOpacity = 80;             // dashboard backdrop opacity %, default matches existing glass
     std::atomic<bool> raisingPanelShown{false}; // fixed-position dashboard is visible
     bool raiseHoldArmed = false;            // left button is down and waiting to become a long press
@@ -2521,6 +2725,7 @@ struct App {
     bool raisePanelDismissArmed = false;    // opening hold has fully released; next click dismisses
     bool raisePanelPrevLeft = false;
     unsigned long long raisePanelLastSecond = ~0ULL, raisePanelLastBalance = ~0ULL, raisePanelLastXp = ~0ULL;
+    int raisePanelLastPinned = -2;          // invalid sentinel so the first paint always includes the pinned strip
     std::atomic<bool> raisePanelDismissRequested{false};
     std::atomic<long> raisePanelClickX{-1}, raisePanelClickY{-1};
     RECT raiseFeedRects[8]{};
@@ -2591,6 +2796,7 @@ struct App {
     int textInputHideMode = 0; // 0 = semi-transparent (30%), 1 = completely hidden
     bool autoUpdateEnabled = true;
     std::atomic<bool> updateBusy{false};
+    std::atomic<int> updateLastResult{-2}; // -2 idle, 0 no update, 1 ready, 2 failed
     std::atomic<bool> updateInteractive{false};
     std::wstring updateReadyExe, updateReadyVersion;
     double textInputClearAtMs = 0.0;
@@ -2798,6 +3004,11 @@ struct App {
         if (f >> offsetYSetting && isCursorOffsetOption(offsetYSetting)) {
             cursorOffsetY = offsetYSetting;
         }
+        raiseXpCoinCarry = 0;
+        unsigned long long coinCarrySetting = 0;
+        if (f >> coinCarrySetting && coinCarrySetting <= 1) {
+            raiseXpCoinCarry = static_cast<unsigned>(coinCarrySetting);
+        }
         return true;
     }
 
@@ -2827,7 +3038,8 @@ struct App {
           << (autoUpdateEnabled ? 1 : 0) << "\n"
           << static_cast<int>(cursorDirectionMode) << "\n"
           << cursorOffsetX << "\n"
-          << cursorOffsetY << "\n";
+          << cursorOffsetY << "\n"
+          << raiseXpCoinCarry << "\n";
         f.flush();
         return f.good();
     }
@@ -2909,6 +3121,7 @@ struct App {
         if (readQword(L"RaiseLastWallMs", q)) { raiseLastWallMs = q; anyLoaded = true; }
         if (readQword(L"RaiseSpent", q)) { raiseSpent = q; anyLoaded = true; }
         if (readQword(L"RaiseTotalXp", q)) { raiseTotalXp = q; anyLoaded = true; }
+        if (readDword(L"RaiseXpCoinCarry", v) && v <= 1) { raiseXpCoinCarry = v; anyLoaded = true; }
         if (readDword(L"RaisePanelOpacity", v) && isRaisePanelOpacityOption(static_cast<int>(v))) {
             raisePanelOpacity = static_cast<int>(v);
             anyLoaded = true;
@@ -2962,6 +3175,7 @@ struct App {
         writeQword(L"RaiseLastWallMs", raiseLastWallMs);
         writeQword(L"RaiseSpent", raiseSpent);
         writeQword(L"RaiseTotalXp", raiseTotalXp);
+        writeDword(L"RaiseXpCoinCarry", static_cast<DWORD>(raiseXpCoinCarry));
         writeDword(L"RaisePanelOpacity", static_cast<DWORD>(raisePanelOpacity));
         writeDword(L"LongPressTime", 0u); // retired in 1.1.12
         writeDword(L"CursorPackVersion", 1u);
@@ -2998,6 +3212,7 @@ struct App {
               << "last_wall_ms=" << raiseLastWallMs << "\n"
               << "spent=" << raiseSpent << "\n"
               << "total_xp=" << raiseTotalXp << "\n"
+              << "xp_coin_carry=" << raiseXpCoinCarry << "\n"
               << "panel_opacity=" << raisePanelOpacity << "\n"
               << "bonus_money=" << raiseBonusMoney << "\n"
               << "feed_total=" << raiseFeedTotal << "\n"
@@ -3005,7 +3220,8 @@ struct App {
               << "daily_day=" << raiseDailyDay << "\n"
               << "daily_mask=" << raiseDailyMask << "\n"
               << "daily_active_ms=" << raiseDailyActiveMs << "\n"
-              << "daily_feed_count=" << raiseDailyFeedCount << "\n";
+              << "daily_feed_count=" << raiseDailyFeedCount << "\n"
+              << "pinned_task=" << (raisePinnedTask + 1) << "\n"; // 0 = none, 1..N = task index + 1
             for (size_t i = 0; i < std::size(raiseFoodCounts); ++i)
                 f << "food_count_" << i << "=" << raiseFoodCounts[i] << "\n";
             f.flush();
@@ -3031,7 +3247,9 @@ struct App {
         };
         unsigned long long schema = 0, enabled = 0, active = 0, lastWall = 0, spent = 0, xp = 0, opacity = 80;
         unsigned long long bonus = 0, feedTotal = 0, achMask = 0, dailyActive = 0, foodCounts[8]{};
+        unsigned long long coinCarry = 0;
         unsigned dailyDay = 0, dailyMask = 0, dailyFed = 0;
+        int pinnedTask = -1; // absent (older saves) or invalid -> no pinned task
         bool haveSchema = false, haveEnabled = false, haveActive = false, haveLast = false;
         bool haveSpent = false, haveXp = false;
         std::string line;
@@ -3048,6 +3266,7 @@ struct App {
             else if (key == "last_wall_ms") { lastWall = parsed; haveLast = true; }
             else if (key == "spent") { spent = parsed; haveSpent = true; }
             else if (key == "total_xp") { xp = parsed; haveXp = true; }
+            else if (key == "xp_coin_carry" && parsed <= 1) coinCarry = parsed;
             else if (key == "panel_opacity" && isRaisePanelOpacityOption(static_cast<int>(parsed))) opacity = parsed;
             else if (key == "bonus_money") bonus = parsed;
             else if (key == "feed_total") feedTotal = parsed;
@@ -3056,6 +3275,10 @@ struct App {
             else if (key == "daily_mask") dailyMask = static_cast<unsigned>(parsed);
             else if (key == "daily_active_ms") dailyActive = parsed;
             else if (key == "daily_feed_count") dailyFed = static_cast<unsigned>(parsed);
+            else if (key == "pinned_task") {
+                pinnedTask = (parsed >= 1 && parsed <= std::size(kRaiseDailyTasks))
+                    ? static_cast<int>(parsed) - 1 : -1;
+            }
             else if (key.rfind("food_count_", 0) == 0) {
                 size_t index = static_cast<size_t>(std::strtoull(key.c_str() + 11, nullptr, 10));
                 if (index < std::size(foodCounts)) foodCounts[index] = parsed;
@@ -3068,6 +3291,7 @@ struct App {
         raiseLastWallMs = lastWall;
         raiseSpent = spent;
         raiseTotalXp = xp;
+        raiseXpCoinCarry = static_cast<unsigned>(coinCarry);
         raisePanelOpacity = static_cast<int>(opacity);
         raiseBonusMoney = bonus;
         raiseFeedTotal = feedTotal;
@@ -3077,6 +3301,7 @@ struct App {
         raiseDailyMask = dailyMask;
         raiseDailyFeedCount = dailyFed;
         raiseDailyDay = dailyDay;
+        raisePinnedTask = pinnedTask;
         raiseSavedWallMs = 0;
         return true;
     }
@@ -3286,368 +3511,542 @@ struct App {
         }
     }
 
-    void showTrayMenu() {
-        HMENU menu = CreatePopupMenu();
-        if (!menu) return;
-        std::vector<HBITMAP> foodIcons;
-        auto addChoice = [&](UINT id, const wchar_t* label, bool checked) {
-            AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
+    std::wstring controlPanelRoot() const {
+        const std::wstring exeDir = getExeDir();
+        const wchar_t* relativeCandidates[] = {
+            L"\\control-panel",
+            L"\\control-panel-preview",
         };
-        auto addChoiceTo = [](HMENU target, UINT id, const wchar_t* label, bool checked) {
-            AppendMenuW(target, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
-        };
-        HMENU lookMenu = CreatePopupMenu();        // 猫咪工坊：毛色、体型、透明度
-        HMENU companionMenu = CreatePopupMenu();   // 日常陪伴：距离、睡眠、毛线球等
-        HMENU performanceMenu = CreatePopupMenu(); // 指针与性能
-        HMENU systemMenu = CreatePopupMenu();      // 托盘与系统
-        HMENU coatMenu = CreatePopupMenu();
-        if (coatMenu) {
-            addChoiceTo(coatMenu, IDM_COAT_BLACK,  L"黑猫", coat == cat::CatCoat::Black);
-            addChoiceTo(coatMenu, IDM_COAT_ORANGE, L"橘猫", coat == cat::CatCoat::Orange);
-            addChoiceTo(coatMenu, IDM_COAT_CALICO, L"三花猫", coat == cat::CatCoat::Calico);
-            addChoiceTo(coatMenu, IDM_COAT_RAGDOLL, L"布偶猫", coat == cat::CatCoat::Ragdoll);
-            addChoiceTo(coatMenu, IDM_COAT_TABBY, L"狸花猫", coat == cat::CatCoat::Tabby);
-            addChoiceTo(coatMenu, IDM_COAT_SIAMESE, L"暹罗猫", coat == cat::CatCoat::Siamese);
-            addChoiceTo(coatMenu, IDM_COAT_ABYSSINIAN, L"阿比西尼亚猫", coat == cat::CatCoat::Abyssinian);
-            addChoiceTo(coatMenu, IDM_COAT_WOLF, L"小蓝咪", coat == cat::CatCoat::Wolf);
-            addChoiceTo(coatMenu, IDM_COAT_LUOXIAOHEI, L"罗小黑", coat == cat::CatCoat::LuoXiaohei);
-            addChoiceTo(coatMenu, IDM_COAT_COW, L"奶牛猫", coat == cat::CatCoat::Cow);
-            AppendMenuW(lookMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(coatMenu), L"小猫种类");
+        for (const wchar_t* rel : relativeCandidates) {
+            std::wstring dir = exeDir + rel;
+            std::wstring index = dir + L"\\index.html";
+            if (GetFileAttributesW(index.c_str()) != INVALID_FILE_ATTRIBUTES) return dir;
         }
-        if (lookMenu) {
-            AppendMenuW(lookMenu, MF_STRING, IDM_CREATIVE_WORKSHOP, customCatEnabled ? L"打开创意工坊（自定义配色使用中）…" : L"打开创意工坊…");
-            AppendMenuW(lookMenu, MF_SEPARATOR, 0, nullptr);
-        }
-        HMENU sizeMenu = CreatePopupMenu();
-        if (sizeMenu) {
-            addChoiceTo(sizeMenu, IDM_SIZE_SMALL,  L"小", sizeVal == 55);
-            addChoiceTo(sizeMenu, IDM_SIZE_MEDIUM, L"中", sizeVal == 78);
-            addChoiceTo(sizeMenu, IDM_SIZE_LARGE,  L"大", sizeVal == 116);
-            AppendMenuW(lookMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(sizeMenu), L"体型大小");
-        }
-        HMENU opacityMenu = CreatePopupMenu();
-        if (opacityMenu) {
-            for (size_t i = 0; i < std::size(kCatOpacityValues); ++i) {
-                int value = kCatOpacityValues[i];
-                std::wstring label = std::to_wstring(value) + L"%";
-                addChoiceTo(opacityMenu, IDM_CAT_OPACITY_BASE + static_cast<UINT>(i),
-                            label.c_str(), catOpacity == value);
-            }
-            AppendMenuW(lookMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacityMenu), L"小猫透明度");
-        }
-        if (raisingEnabled) updateRaiseClock();
-        HMENU raiseMenu = CreatePopupMenu();
-        if (raiseMenu) {
-            addChoiceTo(raiseMenu, IDM_RAISE_TOGGLE, L"开启养成模式", raisingEnabled);
-            AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0, L"桌面长按左键打开养成面板");
-            if (raisingEnabled) {
-                AppendMenuW(raiseMenu, MF_SEPARATOR, 0, nullptr);
-                unsigned long long totalSec = raiseActiveMs / 1000ULL;
-                unsigned long long hh = totalSec / 3600ULL;
-                unsigned long long mm = (totalSec / 60ULL) % 60ULL;
-                unsigned long long ss = totalSec % 60ULL;
-                wchar_t timeLabel[96]{};
-                swprintf_s(timeLabel, L"养成总时间：%llu:%02llu:%02llu", hh, mm, ss);
-                AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0, timeLabel);
-                std::wstring moneyLabel = L"金钱：" + std::to_wstring(raiseBalance()) + L" 元";
-                AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0, moneyLabel.c_str());
-                RaiseProgress prog = raiseProgressFor(raiseTotalXp);
-                std::wstring progressLabel = L"好感度：" + std::to_wstring(prog.level) + L" 级  (" +
-                    std::to_wstring(prog.exp) + L"/" + std::to_wstring(prog.need) + L")";
-                AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0, progressLabel.c_str());
-                AppendMenuW(raiseMenu, MF_STRING | MF_DISABLED, 0,
-                            (std::wstring(L"当前称号：") + raiseTitleFor(prog.level)).c_str());
-
-                ensureRaiseDay();
-                HMENU dailyMenu = CreatePopupMenu();
-                if (dailyMenu) {
-                    for (size_t i = 0; i < std::size(kRaiseDailyTasks); ++i) {
-                        const auto& task = kRaiseDailyTasks[i];
-                        bool done = raiseDailyTaskDone(i);
-                        bool claimed = (raiseDailyMask & (1u << i)) != 0;
-                        unsigned long long value = task.kind == 0 ? raiseDailyFeedCount : raiseDailyActiveMs / 60000ULL;
-                        std::wstring label = task.name;
-                        UINT flags = MF_STRING;
-                        if (claimed) {
-                            flags |= MF_DISABLED | MF_CHECKED;
-                            label += L"（已领取）";
-                        } else if (done) {
-                            label = L"领取：" + label + L"（+" + std::to_wstring(task.reward) + L" 元）";
-                        } else {
-                            flags |= MF_DISABLED;
-                            unsigned long long target = task.kind == 0 ? task.target : task.target / 60000ULL;
-                            label += L"（进度 " + std::to_wstring(std::min(value, target)) + L"/" + std::to_wstring(target) + L"）";
-                        }
-                        AppendMenuW(dailyMenu, flags, IDM_RAISE_DAILY_BASE + static_cast<UINT>(i), label.c_str());
-                    }
-                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(dailyMenu), L"今日小目标");
-                }
-
-                HMENU achievementMenu = CreatePopupMenu();
-                if (achievementMenu) {
-                    AppendMenuW(achievementMenu, MF_STRING | MF_DISABLED, 0,
-                                (std::wstring(L"当前称号：") + raiseTitleFor(prog.level)).c_str());
-                    AppendMenuW(achievementMenu, MF_SEPARATOR, 0, nullptr);
-                    for (size_t i = 0; i < std::size(kRaiseAchievements); ++i) {
-                        const auto& ach = kRaiseAchievements[i];
-                        unsigned long long value = raiseAchievementValue(ach.kind);
-                        bool done = value >= ach.target;
-                        bool claimed = (raiseAchievementMask & (1ULL << i)) != 0;
-                        std::wstring label = ach.name;
-                        UINT flags = MF_STRING;
-                        if (claimed) {
-                            flags |= MF_DISABLED | MF_CHECKED;
-                            label += L"（已领取）";
-                        } else if (done) {
-                            label = L"领取：" + label + L"（+" + std::to_wstring(ach.reward) + L" 元）";
-                        } else {
-                            flags |= MF_DISABLED;
-                            std::wstring progress;
-                            if (ach.kind == 0) progress = std::to_wstring(value) + L"/" + std::to_wstring(ach.target) + L" 次";
-                            else if (ach.kind == 1) progress = std::to_wstring(value / 60000ULL) + L"/" + std::to_wstring(ach.target / 60000ULL) + L" 分钟";
-                            else progress = L"Lv." + std::to_wstring(value) + L"/" + std::to_wstring(ach.target);
-                            label += L"（" + progress + L"）";
-                        }
-                        AppendMenuW(achievementMenu, flags, IDM_RAISE_ACHIEVEMENT_BASE + static_cast<UINT>(i), label.c_str());
-                        HBITMAP badge = makeRaiseAchievementIconBitmap(static_cast<int>(i));
-                        if (badge) {
-                            MENUITEMINFOW mii{}; mii.cbSize = sizeof(mii); mii.fMask = MIIM_BITMAP; mii.hbmpItem = badge;
-                            SetMenuItemInfoW(achievementMenu, IDM_RAISE_ACHIEVEMENT_BASE + static_cast<UINT>(i), FALSE, &mii);
-                            foodIcons.push_back(badge);
-                        }
-                    }
-                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(achievementMenu), L"成就与称号");
-                }
-
-                HMENU codexMenu = CreatePopupMenu();
-                if (codexMenu) {
-                    for (size_t i = 0; i < std::size(kRaiseFoods); ++i) {
-                        std::wstring label = std::wstring(kRaiseFoods[i].name) + L"  ×" + std::to_wstring(raiseFoodCounts[i]);
-                        if (raiseFoodCounts[i] == 0) label += L"（还没尝过）";
-                        AppendMenuW(codexMenu, MF_STRING | MF_DISABLED, 0, label.c_str());
-                        HBITMAP icon = makeRaiseFoodIconBitmap(static_cast<int>(i));
-                        if (icon) {
-                            // Codex entries are disabled, so identify them by their
-                            // build order when attaching the pixel plate.
-                            UINT pos = GetMenuItemCount(codexMenu) - 1;
-                            MENUITEMINFOW mii{}; mii.cbSize = sizeof(mii); mii.fMask = MIIM_BITMAP; mii.hbmpItem = icon;
-                            SetMenuItemInfoW(codexMenu, pos, TRUE, &mii);
-                            foodIcons.push_back(icon);
-                        }
-                    }
-                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(codexMenu), L"投喂图鉴");
-                }
-
-                HMENU feedMenu = CreatePopupMenu();
-                if (feedMenu) {
-                    unsigned long long balance = raiseBalance();
-                    for (size_t i = 0; i < std::size(kRaiseFoods); ++i) {
-                        const RaiseFood& food = kRaiseFoods[i];
-                        std::wstring label = std::wstring(food.name) + L"  " + std::to_wstring(food.price) +
-                            L" 元  +" + std::to_wstring(food.exp) + L" 好感经验";
-                        UINT flags = MF_STRING | ((balance >= food.price) ? 0u : MF_GRAYED);
-                        UINT itemId = IDM_RAISE_FEED_BASE + static_cast<UINT>(i);
-                        AppendMenuW(feedMenu, flags, itemId, label.c_str());
-                        HBITMAP icon = makeRaiseFoodIconBitmap(static_cast<int>(i));
-                        if (icon) {
-                            MENUITEMINFOW mii{};
-                            mii.cbSize = sizeof(mii);
-                            mii.fMask = MIIM_BITMAP;
-                            mii.hbmpItem = icon;
-                            SetMenuItemInfoW(feedMenu, itemId, FALSE, &mii);
-                            foodIcons.push_back(icon);
-                        }
-                    }
-                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(feedMenu), L"喂养小猫");
-                }
-                HMENU panelOpacityMenu = CreatePopupMenu();
-                if (panelOpacityMenu) {
-                    for (size_t i = 0; i < std::size(kRaisePanelOpacityValues); ++i) {
-                        int value = kRaisePanelOpacityValues[i];
-                        std::wstring label = std::to_wstring(value) + L"%";
-                        addChoiceTo(panelOpacityMenu, IDM_RAISE_PANEL_OPACITY_BASE + static_cast<UINT>(i),
-                                    label.c_str(), raisePanelOpacity == value);
-                    }
-                    AppendMenuW(raiseMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(panelOpacityMenu), L"面板不透明度");
-                }
-                AppendMenuW(raiseMenu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(raiseMenu, MF_STRING, IDM_RAISE_BACKUP, L"备份养成进度");
-                AppendMenuW(raiseMenu, MF_STRING, IDM_RAISE_RESTORE, L"恢复上次备份");
-            }
-            // 养成模式 is appended to the top-level menu after all categories are built.
-        }
-        HMENU distanceMenu = CreatePopupMenu();
-        if (distanceMenu) {
-            for (size_t i = 0; i < std::size(kCursorDistanceValues); ++i) {
-                int value = kCursorDistanceValues[i];
-                std::wstring label = (value == 0) ? L"关闭（紧贴光标）"
-                                                  : std::to_wstring(value) + L" px";
-                addChoiceTo(distanceMenu, IDM_CAT_DISTANCE_BASE + static_cast<UINT>(i),
-                            label.c_str(), cursorDistance == value);
-            }
-            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(distanceMenu), L"小猫距离光标");
-        }
-        HMENU directionMenu = CreatePopupMenu();
-        if (directionMenu) {
-            addChoiceTo(directionMenu, IDM_CAT_DIRECTION_BASE + 0, L"跟着鼠标身后（追着鼠标）",
-                        cursorDirectionMode == CursorDirectionMode::FollowBehind);
-            addChoiceTo(directionMenu, IDM_CAT_DIRECTION_BASE + 1, L"跑到鼠标前面（被鼠标赶）",
-                        cursorDirectionMode == CursorDirectionMode::FollowAhead);
-            addChoiceTo(directionMenu, IDM_CAT_DIRECTION_BASE + 2, L"固定在右侧",
-                        cursorDirectionMode == CursorDirectionMode::FixedRight);
-            addChoiceTo(directionMenu, IDM_CAT_DIRECTION_BASE + 3, L"手动 XY（自由定位）",
-                        cursorDirectionMode == CursorDirectionMode::ManualXY);
-            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(directionMenu), L"小猫方位");
-        }
-        auto offsetLabel = [](bool horizontal, int value) {
-            if (value == 0) return std::wstring(L"居中");
-            std::wstring label = horizontal ? (value < 0 ? L"向左 " : L"向右 ")
-                                            : (value < 0 ? L"向上 " : L"向下 ");
-            label += std::to_wstring(value < 0 ? -value : value) + L" px";
-            return label;
-        };
-        HMENU offsetXMenu = CreatePopupMenu();
-        if (offsetXMenu) {
-            for (size_t i = 0; i < std::size(kCursorOffsetValues); ++i) {
-                int value = kCursorOffsetValues[i];
-                std::wstring label = offsetLabel(true, value);
-                addChoiceTo(offsetXMenu, IDM_CAT_OFFSET_X_BASE + static_cast<UINT>(i),
-                            label.c_str(), cursorOffsetX == value);
-            }
-            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(offsetXMenu), L"X 轴（左右）");
-        }
-        HMENU offsetYMenu = CreatePopupMenu();
-        if (offsetYMenu) {
-            for (size_t i = 0; i < std::size(kCursorOffsetValues); ++i) {
-                int value = kCursorOffsetValues[i];
-                std::wstring label = offsetLabel(false, value);
-                addChoiceTo(offsetYMenu, IDM_CAT_OFFSET_Y_BASE + static_cast<UINT>(i),
-                            label.c_str(), cursorOffsetY == value);
-            }
-            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(offsetYMenu), L"Y 轴（上下）");
-        }
-        addChoiceTo(companionMenu, IDM_SLEEP_CANCELLED, L"取消小猫睡觉", sleepCancelled);
-        HMENU sleepDelayMenu = CreatePopupMenu();
-        if (sleepDelayMenu) {
-            for (size_t i = 0; i < std::size(kSleepDelayValues); ++i) {
-                int value = kSleepDelayValues[i];
-                std::wstring label = (value < 60) ? (std::to_wstring(value) + L" 秒")
-                                                   : (std::to_wstring(value / 60) + L" 分钟");
-                addChoiceTo(sleepDelayMenu, IDM_SLEEP_DELAY_BASE + static_cast<UINT>(i),
-                            label.c_str(), sleepDelay == value);
-            }
-            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(sleepDelayMenu), L"小猫睡觉时间");
-        }
-        AppendMenuW(companionMenu, MF_SEPARATOR, 0, nullptr);
-        addChoiceTo(companionMenu, IDM_PIN_CAT, L"固定小猫", pinned);
-        addChoiceTo(companionMenu, IDM_HIDE_CAT, L"隐藏小猫", hideCat);
-        HMENU textInputHideMenu = CreatePopupMenu();
-        if (textInputHideMenu) {
-            addChoiceTo(textInputHideMenu, IDM_AUTO_HIDE_TEXT_INPUT, L"启用自动隐藏", autoHideTextInput);
-            AppendMenuW(textInputHideMenu, MF_SEPARATOR, 0, nullptr);
-            addChoiceTo(textInputHideMenu, IDM_TEXT_INPUT_TRANSLUCENT, L"半透明（30%）", textInputHideMode == 0);
-            addChoiceTo(textInputHideMenu, IDM_TEXT_INPUT_FULL_HIDE, L"完全隐藏", textInputHideMode == 1);
-            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(textInputHideMenu), L"文本输入时自动隐藏");
-        }
-        HMENU curMenu = CreatePopupMenu();
-        if (curMenu) {
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::LegacyPack      ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_LEGACY,        L"原来的红点指针 (1.5.4.4)");
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWand       ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP,        L"绿色逗猫棒 (弹性弯曲)");
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWandStatic ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP_STATIC, L"绿色逗猫棒 (静态省资源)");
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::LaserDot         ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_LASER_DOT,     L"小红点激光笔");
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::SystemNative     ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_NATIVE,        L"保留系统指针");
-            AppendMenuW(performanceMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(curMenu), L"指针样式");
-        }
-        HMENU yarnMenu = CreatePopupMenu();
-        if (yarnMenu) {
-            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::HideOnFileDrag ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_HIDE_FILE, L"拖动文件时隐藏 (推荐)");
-            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Always         ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_ALWAYS,    L"始终显示");
-            AppendMenuW(yarnMenu, MF_STRING | (yarnMode == YarnMode::Disabled       ? MF_CHECKED : MF_UNCHECKED), IDM_YARN_OFF,       L"关闭毛线球 (仅伸爪推动)");
-            AppendMenuW(companionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(yarnMenu), L"拖动毛线球");
-        }
-        HMENU fpsMenu = CreatePopupMenu();
-        if (fpsMenu) {
-            AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 0  ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_AUTO, L"自动高刷 (推荐)");
-            AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 60 ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_60,   L"60 FPS (低占用)");
-            AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 30 ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_30,   L"30 FPS (极省电)");
-            AppendMenuW(performanceMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(fpsMenu), L"帧率上限");
-        }
-        HMENU taskbarTextMenu = CreatePopupMenu();
-        if (taskbarTextMenu) {
-            auto addTextChoice = [&](UINT id, const wchar_t* label, bool checked) {
-                AppendMenuW(taskbarTextMenu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
-            };
-            addTextChoice(IDM_TASKBAR_TEXT_VISIBLE, L"显示自定义文字", taskbarText.visiblePref());
-            AppendMenuW(taskbarTextMenu, MF_STRING, IDM_TASKBAR_TEXT_EDIT, L"编辑自定义文字…");
-            AppendMenuW(taskbarTextMenu, MF_STRING, IDM_TASKBAR_TEXT_FONT, L"选择字体…");
-            AppendMenuW(taskbarTextMenu, MF_SEPARATOR, 0, nullptr);
-
-            HMENU backgroundMenu = CreatePopupMenu();
-            if (backgroundMenu) {
-                auto bg = taskbarText.background();
-                AppendMenuW(backgroundMenu, MF_STRING | (bg == TaskbarTextBackground::Acrylic ? MF_CHECKED : MF_UNCHECKED),
-                            IDM_TASKBAR_TEXT_BG_ACRYLIC, L"亚克力");
-                AppendMenuW(backgroundMenu, MF_STRING | (bg == TaskbarTextBackground::Frosted ? MF_CHECKED : MF_UNCHECKED),
-                            IDM_TASKBAR_TEXT_BG_FROSTED, L"毛玻璃");
-                AppendMenuW(backgroundMenu, MF_STRING | (bg == TaskbarTextBackground::Solid ? MF_CHECKED : MF_UNCHECKED),
-                            IDM_TASKBAR_TEXT_BG_SOLID, L"纯色");
-                AppendMenuW(backgroundMenu, MF_STRING | (bg == TaskbarTextBackground::Outline ? MF_CHECKED : MF_UNCHECKED),
-                            IDM_TASKBAR_TEXT_BG_OUTLINE, L"透明圆框");
-                AppendMenuW(backgroundMenu, MF_STRING | (bg == TaskbarTextBackground::Transparent ? MF_CHECKED : MF_UNCHECKED),
-                            IDM_TASKBAR_TEXT_BG_TRANSPARENT, L"纯透明");
-                AppendMenuW(taskbarTextMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(backgroundMenu), L"背景");
-            }
-            HMENU solidColorMenu = CreatePopupMenu();
-            if (solidColorMenu) {
-                const auto& colors = taskbarui::palette();
-                const std::wstring currentSolid = taskbarText.solidColor();
-                for (int i = 0; i < static_cast<int>(colors.size()); ++i) {
-                    std::wstring label = std::wstring(colors[i].name) + L"  " + colors[i].hex;
-                    AppendMenuW(solidColorMenu,
-                                MF_STRING | (_wcsicmp(currentSolid.c_str(), colors[i].hex) == 0 ? MF_CHECKED : MF_UNCHECKED),
-                                IDM_TASKBAR_TEXT_COLOR_BASE + static_cast<UINT>(i), label.c_str());
-                }
-                AppendMenuW(taskbarTextMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(solidColorMenu),
-                            L"纯色背景颜色（24色）");
-            }
-            AppendMenuW(taskbarTextMenu, MF_SEPARATOR, 0, nullptr);
-            addTextChoice(IDM_TASKBAR_TEXT_LOCKED, L"固定文字位置", taskbarText.locked());
-            AppendMenuW(taskbarTextMenu, MF_STRING, IDM_TASKBAR_TEXT_RESET_POS, L"恢复默认位置");
-            AppendMenuW(systemMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(taskbarTextMenu), L"任务栏文字设置");
-        }
-        AppendMenuW(performanceMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(performanceMenu, MF_STRING | (autoPauseFullscreen ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_FS, L"全屏/游戏自动静默");
-        AppendMenuW(performanceMenu, MF_STRING | (hideFromCapture ? MF_CHECKED : MF_UNCHECKED), IDM_HIDE_CAPTURE, L"截图/录屏时隐藏");
-        AppendMenuW(companionMenu, MF_STRING | (musicNodEnabled ? MF_CHECKED : MF_UNCHECKED), IDM_MUSIC_NOD, L"跟着音乐点头（仅音乐软件）");
-        AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(systemMenu, MF_STRING | (isAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, L"开机自启动");
-        AppendMenuW(systemMenu, MF_STRING, IDM_TRAY_SETTINGS, L"托盘图标设置…");
-        AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(systemMenu, MF_STRING, IDM_TOGGLE, userPaused ? L"恢复猫猫光标" : L"暂停并恢复系统指针");
-
-        // Five tidy top-level groups instead of exposing every setting at once.
-        if (raiseMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(raiseMenu), L"养成模式");
-        if (lookMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(lookMenu), L"猫咪工坊");
-        if (companionMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(companionMenu), L"日常陪伴");
-        if (performanceMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(performanceMenu), L"指针与性能");
-        if (systemMenu) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(systemMenu), L"托盘与系统");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        UINT busyFlag = updateBusy.load() ? (MF_DISABLED | MF_GRAYED) : 0u;
-        AppendMenuW(menu, MF_STRING | busyFlag, IDM_UPDATE_OFFICIAL, L"官方 GitHub 下载更新");
-        AppendMenuW(menu, MF_STRING | busyFlag, IDM_UPDATE_MIRROR, L"国内镜像 GitHub 下载更新");
-        AppendMenuW(menu, MF_STRING | (autoUpdateEnabled ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_UPDATE, L"自动检查更新");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
-
-        POINT pt{};
-        GetCursorPos(&pt);
-        UINT chosen = runGlassTrayPanel(this, menu);
-        DestroyMenu(menu);
-        for (HBITMAP bmp : foodIcons) DeleteObject(bmp);
-        if (chosen) PostMessageW(msgHwnd, WM_COMMAND, MAKEWPARAM(chosen, 0), 0);
+        return {};
     }
 
-    void updateSpriteSizes() {
+    static std::string bridgeErrorJson(const std::string& text) {
+        return std::string("{\"ok\":false,\"error\":") + catbridge::jsonString(text) + "}";
+    }
+
+    bool startControlPanelBridge() {
+        if (controlBridge.running()) return true;
+        std::wstring root = controlPanelRoot();
+        if (root.empty()) return false;
+        bridgeToken = catbridge::makeToken();
+        return controlBridge.start(root, bridgeToken, [this](const std::string& method, const std::string& path, const std::string& body) {
+            return dispatchBridgeRequest(method, path, body);
+        });
+    }
+
+    std::string dispatchBridgeRequest(const std::string& method, const std::string& path, const std::string& body) {
+        if (!msgHwnd || bridgeStopping.load(std::memory_order_acquire)) return bridgeErrorJson("window unavailable");
+        auto* req = new BridgeRequest{method, path, body, {}, CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        if (!req->done) { delete req; return bridgeErrorJson("event unavailable"); }
+        if (!PostMessageW(msgHwnd, WM_APP_BRIDGE, 0, reinterpret_cast<LPARAM>(req))) {
+            CloseHandle(req->done);
+            delete req;
+            return bridgeErrorJson("window unavailable");
+        }
+        DWORD waited = WaitForSingleObject(req->done, 5000);
+        std::string out = waited == WAIT_OBJECT_0 ? req->response : bridgeErrorJson("request timed out");
+        if (waited == WAIT_OBJECT_0) {
+            CloseHandle(req->done);
+            delete req;
+        }
+        return out;
+    }
+
+    static bool bridgeHexColor(const std::string& raw, uint32_t& out) {
+        std::string s = raw;
+        if (!s.empty() && s[0] == '#') s.erase(s.begin());
+        if (s.size() != 6) return false;
+        unsigned value = 0;
+        for (char c : s) {
+            int d = catbridge::hexDigit(c);
+            if (d < 0) return false;
+            value = (value << 4) | static_cast<unsigned>(d);
+        }
+        out = 0xFF000000u | value;
+        return true;
+    }
+
+    static std::string bridgeColorHex(uint32_t color) {
+        char buf[8]{};
+        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X",
+                      (color >> 16) & 0xFFu, (color >> 8) & 0xFFu, color & 0xFFu);
+        return buf;
+    }
+
+    bool backupRaiseProgressQuiet() {
+        if (raisingEnabled) updateRaiseClock(false);
+        return saveRaiseProgressStore(raiseBackupPath());
+    }
+
+    bool restoreRaiseProgressQuiet() {
+        if (!loadRaiseProgressStore(raiseBackupPath())) return false;
+        anchorRaiseClockNow();
+        hideTimeBubble();
+        savePrefs();
+        return true;
+    }
+
+    std::string stateJson() {
+        if (raisingEnabled) updateRaiseClock(false);
+        ensureRaiseDay();
+        auto B = [](bool v) { return std::string(v ? "true" : "false"); };
+        auto H = [](uint32_t c) { return bridgeColorHex(c); };
+        std::ostringstream o;
+        o << "{\"ok\":true";
+        o << ",\"native\":true";
+        o << ",\"version\":" << catbridge::jsonWide(catup::CURRENT_VERSION);
+        o << ",\"coat\":" << catbridge::jsonString(coatNameStr());
+        o << ",\"customCatEnabled\":" << B(customCatEnabled);
+        o << ",\"customFur\":" << catbridge::jsonString(H(customFur));
+        o << ",\"customPattern\":" << catbridge::jsonString(H(customPattern));
+        o << ",\"customEye\":" << catbridge::jsonString(H(customEye));
+        o << ",\"customPupil\":" << catbridge::jsonString(H(customPupil));
+        o << ",\"customPupilSize\":" << customPupilSize;
+        o << ",\"customPatternStyle\":" << customPatternStyle;
+        o << ",\"customTemplate\":" << customTemplate;
+        o << ",\"sizeVal\":" << sizeVal;
+        o << ",\"sizeIndex\":" << (sizeVal <= 55 ? 1 : (sizeVal <= 78 ? 2 : 3));
+        o << ",\"cursorDistance\":" << cursorDistance;
+        o << ",\"cursorDirection\":" << static_cast<int>(cursorDirectionMode);
+        o << ",\"cursorOffsetX\":" << cursorOffsetX;
+        o << ",\"cursorOffsetY\":" << cursorOffsetY;
+        o << ",\"catOpacity\":" << catOpacity;
+        o << ",\"pinned\":" << B(pinned);
+        o << ",\"hideCat\":" << B(hideCat);
+        o << ",\"autoHideTextInput\":" << B(autoHideTextInput);
+        o << ",\"textInputHideMode\":" << textInputHideMode;
+        o << ",\"musicNodEnabled\":" << B(musicNodEnabled);
+        o << ",\"yarnMode\":" << static_cast<int>(yarnMode);
+        o << ",\"sleepDelay\":" << sleepDelay;
+        o << ",\"sleepCancelled\":" << B(sleepCancelled);
+        o << ",\"fpsCap\":" << fpsCap;
+        o << ",\"fpsTarget\":" << lastTargetHz_;
+        o << ",\"monHz\":" << monHz;
+        o << ",\"cursorStyle\":" << static_cast<int>(cursorStyle);
+        o << ",\"autoPauseFullscreen\":" << B(autoPauseFullscreen);
+        o << ",\"hideFromCapture\":" << B(hideFromCapture);
+        o << ",\"autoUpdateEnabled\":" << B(autoUpdateEnabled);
+        o << ",\"paused\":" << B(userPaused);
+        o << ",\"suspended\":" << B(suspended);
+        o << ",\"raisingEnabled\":" << B(raisingEnabled);
+        o << ",\"raisePinnedTask\":" << raisePinnedTask;
+        o << ",\"raisePanelOpacity\":" << raisePanelOpacity;
+        o << ",\"autostart\":" << B(isAutoStartEnabled());
+
+        o << ",\"taskbar\":{\"ready\":" << B(taskbarTextReady);
+        if (taskbarTextReady) {
+            o << ",\"visible\":" << B(taskbarText.visiblePref());
+            o << ",\"locked\":" << B(taskbarText.locked());
+            o << ",\"background\":" << static_cast<int>(taskbarText.background());
+            o << ",\"solidColor\":" << catbridge::jsonWide(taskbarText.solidColor());
+            o << ",\"colorIndex\":" << catbridge::findHexColorIndex(taskbarText.solidColor());
+            o << ",\"outlineWhite\":" << B(taskbarText.outlineWhite());
+            o << ",\"text\":" << catbridge::jsonWide(taskbarText.text());
+            o << ",\"fontFace\":" << catbridge::jsonWide(taskbarText.fontFace());
+            o << ",\"fontPt\":" << taskbarText.fontPt();
+            o << ",\"bold\":" << B(taskbarText.bold());
+            o << ",\"italic\":" << B(taskbarText.italic());
+        }
+        o << "}";
+
+        RaiseProgress rp = raiseProgressFor(raiseTotalXp);
+        o << ",\"raise\":{";
+        o << "\"level\":" << rp.level << ",\"exp\":" << rp.exp << ",\"need\":" << rp.need;
+        o << ",\"totalXp\":" << raiseTotalXp << ",\"title\":" << catbridge::jsonWide(raiseTitleFor(rp.level));
+        o << ",\"xpCoinCarry\":" << raiseXpCoinCarry;
+        o << ",\"balance\":" << raiseBalance() << ",\"earned\":" << raiseEarnedMoney();
+        o << ",\"bonus\":" << raiseBonusMoney << ",\"spent\":" << raiseSpent;
+        o << ",\"activeMs\":" << raiseActiveMs << ",\"feedTotal\":" << raiseFeedTotal;
+        o << ",\"dailyActiveMs\":" << raiseDailyActiveMs << ",\"dailyFeedCount\":" << raiseDailyFeedCount;
+        o << ",\"dailyMask\":" << raiseDailyMask << ",\"pinnedTask\":" << raisePinnedTask;
+        o << ",\"panelOpacity\":" << raisePanelOpacity << ",\"maxLevel\":" << kRaiseMaxLevel;
+        o << ",\"foods\":[";
+        for (size_t i = 0; i < std::size(kRaiseFoods); ++i) {
+            if (i) o << ",";
+            o << "{\"name\":" << catbridge::jsonWide(kRaiseFoods[i].name)
+              << ",\"exp\":" << kRaiseFoods[i].exp << ",\"price\":" << kRaiseFoods[i].price
+              << ",\"count\":" << raiseFoodCounts[i] << "}";
+        }
+        o << "],\"dailyTasks\":[";
+        static const wchar_t* const taskIds[] = {L"feed-1", L"feed-3", L"bond-30", L"feed-5", L"bond-60"};
+        for (size_t i = 0; i < std::size(kRaiseDailyTasks); ++i) {
+            if (i) o << ",";
+            const auto& d = kRaiseDailyTasks[i];
+            unsigned long long value = d.kind == 0 ? raiseDailyFeedCount : raiseDailyActiveMs;
+            bool done = value >= d.target;
+            bool claimed = (raiseDailyMask & (1u << i)) != 0;
+            o << "{\"id\":" << catbridge::jsonWide(taskIds[i]) << ",\"name\":" << catbridge::jsonWide(d.name)
+              << ",\"kind\":" << d.kind << ",\"target\":" << d.target << ",\"reward\":" << d.reward
+              << ",\"value\":" << value << ",\"done\":" << B(done) << ",\"claimed\":" << B(claimed) << "}";
+        }
+        o << "],\"achievements\":[";
+        for (size_t i = 0; i < std::size(kRaiseAchievements); ++i) {
+            if (i) o << ",";
+            const auto& a = kRaiseAchievements[i];
+            unsigned long long value = raiseAchievementValue(a.kind);
+            bool done = value >= a.target;
+            bool claimed = (raiseAchievementMask & (1ULL << i)) != 0;
+            o << "{\"name\":" << catbridge::jsonWide(a.name) << ",\"kind\":" << a.kind
+              << ",\"target\":" << a.target << ",\"reward\":" << a.reward
+              << ",\"value\":" << value << ",\"done\":" << B(done) << ",\"claimed\":" << B(claimed) << "}";
+        }
+        o << "]}";
+
+        o << ",\"update\":{\"busy\":" << B(updateBusy.load()) << ",\"ready\":" << B(!updateReadyExe.empty())
+          << ",\"readyVersion\":" << catbridge::jsonWide(updateReadyVersion)
+          << ",\"result\":" << updateLastResult.load() << ",\"progress\":" << catup::gProgress.load() << "}";
+        if (!bridgeMessage.empty()) {
+            o << ",\"message\":" << catbridge::jsonString(bridgeMessage);
+            bridgeMessage.clear();
+        }
+        o << "}";
+        return o.str();
+    }
+
+    std::string applyBridgeSettings(const std::map<std::string, std::string>& in) {
+        bool dirty = false, redraw = false, taskbarChanged = false;
+        int desiredDirection = -1; // explicit direction wins over offsets in the same patch
+        auto changedInt = [&](int& field, int value) {
+            if (field == value) return false;
+            field = value;
+            dirty = true;
+            return true;
+        };
+        for (const auto& kv : in) {
+            const std::string& key = kv.first;
+            const std::string& val = kv.second;
+            int iv = 0;
+            uint32_t color = 0;
+            if (key == "coat") {
+                cat::CatCoat next = parseCoatName(val);
+                if ((next != coat || customCatEnabled) && (val == "black" || val == "orange" || val == "calico" ||
+                    val == "ragdoll" || val == "tabby" || val == "siamese" || val == "abyssinian" ||
+                    val == "wolf" || val == "luoxiaohei" || val == "cow")) {
+                    coat = next;
+                    customCatEnabled = false;
+                    dirty = true;
+                    redraw = true;
+                    refreshTaskbarText();
+                }
+            } else if (key == "customCatEnabled") {
+                bool next = catbridge::jsonBool(val);
+                if (customCatEnabled != next) { customCatEnabled = next; dirty = true; redraw = true; refreshTaskbarText(); }
+            } else if (key == "customFur" || key == "customPattern" || key == "customEye" || key == "customPupil") {
+                if (!bridgeHexColor(val, color)) continue;
+                uint32_t* dst = key == "customFur" ? &customFur : key == "customPattern" ? &customPattern :
+                                key == "customEye" ? &customEye : &customPupil;
+                if (*dst != color) { *dst = color; dirty = true; redraw = true; }
+            } else if (key == "customPupilSize" && catbridge::jsonInt(val, iv)) {
+                iv = std::clamp(iv, 15, 100);
+                if (changedInt(customPupilSize, iv)) redraw = true;
+            } else if (key == "customPatternStyle" && catbridge::jsonInt(val, iv)) {
+                iv = std::clamp(iv, 0, 3);
+                if (changedInt(customPatternStyle, iv)) redraw = true;
+            } else if (key == "customTemplate" && catbridge::jsonInt(val, iv)) {
+                iv = std::clamp(iv, 0, 5);
+                changedInt(customTemplate, iv);
+            } else if (key == "sizeVal" && catbridge::jsonInt(val, iv)) {
+                if (iv == 55 || iv == 78 || iv == 116) {
+                    if (sizeVal != iv) { sizeVal = iv; dirty = true; updateSpriteSizes(); redraw = true; }
+                }
+            } else if (key == "cursorDistance" && catbridge::jsonInt(val, iv)) {
+                if (cursorDistance != iv) { setCursorDistance(iv); redraw = true; }
+            } else if (key == "cursorDirection" && catbridge::jsonInt(val, iv)) {
+                if (isCursorDirectionOption(iv)) { desiredDirection = iv; }
+            } else if (key == "cursorOffsetX" && catbridge::jsonInt(val, iv)) {
+                if (cursorOffsetX != iv) { setCursorOffsetX(iv); redraw = true; }
+            } else if (key == "cursorOffsetY" && catbridge::jsonInt(val, iv)) {
+                if (cursorOffsetY != iv) { setCursorOffsetY(iv); redraw = true; }
+            } else if (key == "pinned") {
+                bool next = catbridge::jsonBool(val);
+                if (pinned != next) { togglePin(nowMs()); redraw = true; }
+            } else if (key == "hideCat") {
+                bool next = catbridge::jsonBool(val);
+                if (hideCat != next) { toggleHideCat(); redraw = true; }
+            } else if (key == "autoHideTextInput") {
+                bool next = catbridge::jsonBool(val);
+                if (autoHideTextInput != next) { toggleAutoHideTextInput(); redraw = true; }
+            } else if (key == "textInputHideMode" && catbridge::jsonInt(val, iv)) {
+                setTextInputHideMode(iv);
+                redraw = true;
+            } else if (key == "musicNodEnabled") {
+                bool next = catbridge::jsonBool(val);
+                if (musicNodEnabled != next) {
+                    musicNodEnabled = next;
+                    musicNod.setEnabled(next);
+                    dirty = true;
+                    redraw = true;
+                }
+            } else if (key == "yarnMode" && catbridge::jsonInt(val, iv)) {
+                if (iv >= 0 && iv <= 2 && static_cast<int>(yarnMode) != iv) {
+                    yarnMode = static_cast<YarnMode>(iv);
+                    if (yarnMode == YarnMode::Disabled) cancelYarnImmediately();
+                    dirty = true;
+                }
+            } else if (key == "sleepDelay" && catbridge::jsonInt(val, iv)) {
+                if (isSleepDelayOption(iv) && sleepDelay != iv) {
+                    sleepDelay = iv;
+                    if (ctrl) ctrl->setSleepDelaySeconds(sleepDelay);
+                    dirty = true;
+                    redraw = true;
+                }
+            } else if (key == "sleepCancelled") {
+                bool next = catbridge::jsonBool(val);
+                if (sleepCancelled != next) {
+                    sleepCancelled = next;
+                    if (ctrl) ctrl->setSleepCancelled(sleepCancelled);
+                    dirty = true;
+                    redraw = true;
+                }
+            } else if (key == "fpsCap" && catbridge::jsonInt(val, iv)) {
+                if (iv == 0 || iv == 30 || iv == 60) {
+                    if (changedInt(fpsCap, iv)) redraw = true;
+                }
+            } else if (key == "cursorStyle" && catbridge::jsonInt(val, iv)) {
+                if (iv >= 0 && iv <= 4) {
+                    int before = static_cast<int>(cursorStyle);
+                    cursorStyle = static_cast<cat::CursorStyle>(iv);
+                    wandBx = wandBy = wandBvx = wandBvy = 0.0;
+                    wandQx = wandQy = 0;
+                    wandInited = false;
+                    if (before != iv) dirty = true;
+                    if (cursorStyle == cat::CursorStyle::SystemNative) restoreCursor();
+                    else if (!suspended && drawn) applyCursor(dragging, true);
+                }
+            } else if (key == "catOpacity" && catbridge::jsonInt(val, iv)) {
+                if (isCatOpacityOption(iv) && changedInt(catOpacity, iv)) redraw = true;
+            } else if (key == "autoPauseFullscreen") {
+                bool next = catbridge::jsonBool(val);
+                if (autoPauseFullscreen != next) {
+                    autoPauseFullscreen = next;
+                    dirty = true;
+                    checkFullscreen();
+                    refreshTaskbarText();
+                }
+            } else if (key == "hideFromCapture") {
+                bool next = catbridge::jsonBool(val);
+                if (hideFromCapture != next) {
+                    hideFromCapture = next;
+                    applyCaptureVisibility();
+                    dirty = true;
+                }
+            } else if (key == "autoUpdateEnabled") {
+                bool next = catbridge::jsonBool(val);
+                if (autoUpdateEnabled != next) { autoUpdateEnabled = next; dirty = true; }
+            } else if (key == "raisingEnabled") {
+                bool next = catbridge::jsonBool(val);
+                if (raisingEnabled != next) { toggleRaisingMode(nowMs()); redraw = true; }
+            } else if (key == "raisePinnedTask" && catbridge::jsonInt(val, iv)) {
+                if (iv >= -1 && iv < static_cast<int>(std::size(kRaiseDailyTasks))) {
+                    setRaisePinnedTask(iv);
+                    redraw = true;
+                }
+            } else if (key == "raisePanelOpacity" && catbridge::jsonInt(val, iv)) {
+                if (isRaisePanelOpacityOption(iv)) { setRaisePanelOpacity(iv); redraw = true; }
+            } else if (key == "autostart") {
+                bool next = catbridge::jsonBool(val);
+                if (isAutoStartEnabled() != next) setAutoStart(next);
+            } else if (key == "paused") {
+                bool next = catbridge::jsonBool(val);
+                if (userPaused != next) togglePause();
+            } else if (key == "taskbarVisible") {
+                if (taskbarTextReady) { taskbarText.setVisible(catbridge::jsonBool(val)); taskbarChanged = true; }
+            } else if (key == "taskbarLocked") {
+                if (taskbarTextReady) { taskbarText.setLocked(catbridge::jsonBool(val)); taskbarChanged = true; }
+            } else if (key == "taskbarBackground" && catbridge::jsonInt(val, iv)) {
+                if (taskbarTextReady && iv >= 0 && iv <= 4) {
+                    taskbarText.setBackground(static_cast<TaskbarTextBackground>(iv));
+                    taskbarChanged = true;
+                }
+            } else if (key == "taskbarColorIndex" && catbridge::jsonInt(val, iv)) {
+                if (taskbarTextReady && iv >= 0 && iv < 24) { taskbarText.setSolidColor(iv); taskbarChanged = true; }
+            } else if (key == "taskbarSolidColor") {
+                int idx = catbridge::findHexColorIndex(catbridge::utf8ToWide(val));
+                if (taskbarTextReady && idx >= 0) { taskbarText.setSolidColor(idx); taskbarChanged = true; }
+            } else if (key == "taskbarOutlineWhite") {
+                if (taskbarTextReady) { taskbarText.setOutlineWhite(catbridge::jsonBool(val)); taskbarChanged = true; }
+            } else if (key == "taskbarText") {
+                if (taskbarTextReady) { taskbarText.setText(catbridge::utf8ToWide(val)); taskbarChanged = true; }
+            } else if (key == "taskbarFontFace") {
+                if (taskbarTextReady) {
+                    taskbarText.setFont(catbridge::utf8ToWide(val), taskbarText.fontPt(), taskbarText.bold(), taskbarText.italic());
+                    taskbarChanged = true;
+                }
+            } else if (key == "taskbarFontPt") {
+                if (taskbarTextReady) {
+                    double pt = taskbarText.fontPt();
+                    try { pt = std::stod(val); } catch (...) { continue; }
+                    taskbarText.setFont(taskbarText.fontFace(), pt, taskbarText.bold(), taskbarText.italic());
+                    taskbarChanged = true;
+                }
+            } else if (key == "taskbarBold") {
+                if (taskbarTextReady) {
+                    taskbarText.setFont(taskbarText.fontFace(), taskbarText.fontPt(), catbridge::jsonBool(val), taskbarText.italic());
+                    taskbarChanged = true;
+                }
+            } else if (key == "taskbarItalic") {
+                if (taskbarTextReady) {
+                    taskbarText.setFont(taskbarText.fontFace(), taskbarText.fontPt(), taskbarText.bold(), catbridge::jsonBool(val));
+                    taskbarChanged = true;
+                }
+            }
+        }
+        if (desiredDirection >= 0 && static_cast<int>(cursorDirectionMode) != desiredDirection) {
+            setCursorDirection(desiredDirection);
+            redraw = true;
+        }
+        if (dirty) savePrefs();
+        if (taskbarChanged) refreshTaskbarText();
+        if (redraw && !suspended) {
+            double now = nowMs();
+            renderFrame(now);
+            armNextTimer(now);
+        }
+        return stateJson();
+    }
+
+    std::string bridgeAction(const std::map<std::string, std::string>& in) {
+        auto it = in.find("name");
+        std::string name = it == in.end() ? "" : it->second;
+        int iv = 0;
+        auto intArg = [&](int& out) {
+            auto v = in.find("index");
+            if (v == in.end()) v = in.find("value");
+            return v != in.end() && catbridge::jsonInt(v->second, out);
+        };
+        bool redraw = false;
+        if (name == "feed") {
+            if (!intArg(iv) || iv < 0 || iv >= static_cast<int>(std::size(kRaiseFoods))) {
+                bridgeMessage = "无效的投喂项";
+            } else if (!raisingEnabled) {
+                bridgeMessage = "请先开启养成模式";
+            } else if (raiseBalance() < kRaiseFoods[iv].price) {
+                bridgeMessage = "金币不足";
+            } else {
+                unsigned long long before = raiseFeedTotal;
+                feedRaisingCat(static_cast<size_t>(iv));
+                if (raiseFeedTotal > before) {
+                    bridgeMessage = std::string("已投喂：") + catbridge::wideToUtf8(kRaiseFoods[iv].name);
+                    redraw = true;
+                }
+            }
+        } else if (name == "claimDaily") {
+            if (intArg(iv) && iv >= 0 && iv < static_cast<int>(std::size(kRaiseDailyTasks))) {
+                ensureRaiseDay();
+                bool done = raiseDailyTaskDone(static_cast<size_t>(iv));
+                bool claimed = (raiseDailyMask & (1u << iv)) != 0;
+                if (done && !claimed) {
+                    claimRaiseDailyTask(static_cast<size_t>(iv));
+                    bridgeMessage = "已领取奖励";
+                    redraw = true;
+                } else bridgeMessage = "暂不可领取";
+            }
+        } else if (name == "claimAchievement") {
+            if (intArg(iv) && iv >= 0 && iv < static_cast<int>(std::size(kRaiseAchievements))) {
+                bool done = raiseAchievementValue(kRaiseAchievements[iv].kind) >= kRaiseAchievements[iv].target;
+                bool claimed = (raiseAchievementMask & (1ULL << iv)) != 0;
+                if (done && !claimed) {
+                    claimRaiseAchievement(static_cast<size_t>(iv));
+                    bridgeMessage = "已领取奖励";
+                    redraw = true;
+                } else bridgeMessage = "暂不可领取";
+            }
+        } else if (name == "backup") {
+            if (backupRaiseProgressQuiet()) bridgeMessage = "养成进度已备份";
+            else bridgeMessage = "备份失败";
+        } else if (name == "restore") {
+            if (restoreRaiseProgressQuiet()) { bridgeMessage = "已恢复上次备份"; redraw = true; }
+            else bridgeMessage = "没有找到可用的养成进度备份";
+        } else if (name == "togglePause") {
+            togglePause();
+            bridgeMessage = userPaused ? "已暂停小猫光标" : "已恢复小猫光标";
+        } else if (name == "checkUpdate") {
+            catup::Route route = catup::Auto;
+            if (in.count("route")) {
+                const std::string& r = in.at("route");
+                route = r == "official" ? catup::Official : r == "mirror" ? catup::Mirror : catup::Auto;
+            }
+            if (!selfTest) startUpdate(route, false);
+            bridgeMessage = "正在检查更新…";
+        } else if (name == "restartUpdate") {
+            if (launchReadyUpdate()) PostMessageW(msgHwnd, WM_CLOSE, 0, 0);
+            else bridgeMessage = "没有已就绪的更新";
+        } else if (name == "exitApp") {
+            PostMessageW(msgHwnd, WM_CLOSE, 0, 0);
+            bridgeMessage = "小猫光标即将退出";
+        } else if (name == "taskbarSettings") {
+            ShellExecuteW(msgHwnd, L"open", L"ms-settings:taskbar", nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (name == "resetTaskbarPosition") {
+            if (taskbarTextReady) { taskbarText.resetPosition(); refreshTaskbarText(); }
+            bridgeMessage = "文字位置已恢复默认";
+        } else if (name == "chooseTaskbarFont") {
+            if (taskbarTextReady) taskbarText.chooseFont(msgHwnd);
+            refreshTaskbarText();
+        }
+        if (redraw && !suspended) {
+            double now = nowMs();
+            renderFrame(now);
+            armNextTimer(now);
+        }
+        return stateJson();
+    }
+
+    std::string handleBridgeRequest(const BridgeRequest& req) {
+        if (req.path == "/api/state") return stateJson();
+        std::map<std::string, std::string> in;
+        if (!catbridge::parseFlatObject(req.body, in)) return bridgeErrorJson("invalid JSON body");
+        if (req.path == "/api/setting") return applyBridgeSettings(in);
+        if (req.path == "/api/action") return bridgeAction(in);
+        return bridgeErrorJson("unknown endpoint");
+    }
+
+    bool openControlPanelWindow() {
+        const std::wstring exeDir = getExeDir();
+        std::wstring panelDir = controlPanelRoot();
+        if (panelDir.empty()) {
+            MessageBoxW(msgHwnd, L"未找到控制面板文件（control-panel\\index.html）。\n请将压缩包完整解压后再试。", L"猫猫光标", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        std::wstring target = panelDir + L"\\index.html";
+        if (startControlPanelBridge()) {
+            target = catbridge::utf8ToWide(controlBridge.url());
+            const std::wstring panelExe = exeDir + L"\\CatCursorPanel.exe";
+            if (GetFileAttributesW(panelExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                const std::wstring params = L"\"" + target + L"\"";
+                HINSTANCE panel = ShellExecuteW(msgHwnd, L"open", panelExe.c_str(), params.c_str(), exeDir.c_str(), SW_SHOWNORMAL);
+                if (reinterpret_cast<INT_PTR>(panel) > 32) return true;
+            }
+        }
+        HINSTANCE launched = ShellExecuteW(msgHwnd, L"open", target.c_str(), nullptr, exeDir.c_str(), SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(launched) <= 32) {
+            MessageBoxW(msgHwnd, L"无法打开控制面板。请检查默认浏览器是否可用。", L"猫猫光标", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        return true;
+    }
+
+// Right-click menu: only these two commands (plus a separator) are exposed.
+void appendTrayMenuItems(HMENU menu) {
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_PANEL, L"打开控制面板");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
+}
+
+void showTrayMenu() {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    appendTrayMenuItems(menu);
+    UINT chosen = runGlassTrayPanel(this, menu);
+    DestroyMenu(menu);
+    if (chosen) PostMessageW(msgHwnd, WM_COMMAND, MAKEWPARAM(chosen, 0), 0);
+}
+
+void updateSpriteSizes() {
         SpriteBox box = spriteBoxForSize(sizeVal);
         int physCat = std::max(64, static_cast<int>(std::lround(box.dipSize * dpiScale)));
         catWin.canvas().setScratch(&sharedScratch);
@@ -3743,6 +4142,20 @@ struct App {
         u.HighPart = ft.dwHighDateTime;
         return static_cast<unsigned long long>(u.QuadPart / 10000ULL);
     }
+    static unsigned long long raiseAwakeNowMs() {
+        // QueryUnbiasedInterruptTime advances only while Windows is awake. Wall
+        // time would count a sleep/hibernate gap that happened between frames.
+        using QueryUnbiasedFn = BOOL (WINAPI*)(PULONGLONG);
+        static const QueryUnbiasedFn query = []() -> QueryUnbiasedFn {
+            HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+            return kernel ? reinterpret_cast<QueryUnbiasedFn>(
+                                GetProcAddress(kernel, "QueryUnbiasedInterruptTime"))
+                          : nullptr;
+        }();
+        ULONGLONG ticks = 0;
+        if (query && query(&ticks)) return static_cast<unsigned long long>(ticks / 10000ULL);
+        return static_cast<unsigned long long>(GetTickCount64());
+    }
 
     static unsigned raiseLocalDayKey() {
         SYSTEMTIME st{};
@@ -3760,25 +4173,45 @@ struct App {
         }
     }
 
-    // Accrues real system-wall time only while "养成模式" is enabled. The end
-    // of a session is anchored to the last saved wall timestamp, so closing and
-    // reopening the app does not stop time that was left running.
+    // Rebase the live clock when the process starts, progress is restored, or
+    // raising mode is switched. Time before the anchor, while the app was closed
+    // and while it was paused, must never become companionship time.
+    void anchorRaiseClockNow() {
+        if (raisingEnabled) {
+            raiseLastWallMs = raiseWallNowMs();
+            raiseLastAwakeMs = raiseAwakeNowMs();
+        } else {
+            raiseLastWallMs = 0;
+            raiseLastAwakeMs = 0;
+        }
+        raiseSavedWallMs = 0;
+    }
+
+    // Accrue only awake time that elapses while the app is running and raising
+    // mode is enabled. Closed, paused, fullscreen-silent and sleeping intervals
+    // are deliberately excluded from both lifetime and daily companionship.
     void updateRaiseClock(bool forceSave = false) {
         if (!raisingEnabled) return;
         ensureRaiseDay();
         unsigned long long now = raiseWallNowMs();
-        if (raiseLastWallMs == 0) {
+        unsigned long long awake = raiseAwakeNowMs();
+        if (suspended) {
             raiseLastWallMs = now;
-            raiseSavedWallMs = now;
-        } else if (now > raiseLastWallMs) {
-            unsigned long long delta = now - raiseLastWallMs;
-            raiseActiveMs += delta;
-            raiseDailyActiveMs += delta;
+            raiseLastAwakeMs = awake;
+        } else {
+            if (raiseLastWallMs == 0 || raiseLastAwakeMs == 0) {
+                raiseLastWallMs = now;
+                raiseLastAwakeMs = awake;
+            } else if (awake > raiseLastAwakeMs) {
+                unsigned long long delta = awake - raiseLastAwakeMs;
+                raiseActiveMs += delta;
+                raiseDailyActiveMs += delta;
+            }
             raiseLastWallMs = now;
-        } else if (now < raiseLastWallMs) {
-            raiseLastWallMs = now; // tolerate a backward system clock adjustment
+            raiseLastAwakeMs = awake;
         }
-        if (forceSave || raiseSavedWallMs == 0 || now - raiseSavedWallMs >= 60000ULL) {
+        if (forceSave || raiseSavedWallMs == 0 || now < raiseSavedWallMs ||
+            now - raiseSavedWallMs >= 60000ULL) {
             raiseSavedWallMs = now;
             savePrefs();
         }
@@ -3818,6 +4251,18 @@ struct App {
         savePrefs();
     }
 
+    // 任务置顶（托盘「置顶任务」单选子菜单 + 桌面长按养成面板的置顶条）。
+    // -1 表示不置顶；持久化写入 raising-progress.ini 的 pinned_task（0 = 不置顶）。
+    void setRaisePinnedTask(int task) {
+        if (task < -1 || task >= static_cast<int>(std::size(kRaiseDailyTasks))) return;
+        if (task == raisePinnedTask) return;
+        raisePinnedTask = task;
+        savePrefs();
+        if (raisingPanelShown.load(std::memory_order_acquire)) {
+            raisePanelRefreshMs = 0.0; // repaint the pinned strip on the next frame, reusing the cached glass
+        }
+    }
+
     void setRaisePanelOpacity(int value) {
         if (!isRaisePanelOpacityOption(value) || value == raisePanelOpacity) return;
         raisePanelOpacity = value;
@@ -3844,9 +4289,7 @@ struct App {
             return;
         }
         // Do not count the downtime between backup and restore as newly played time.
-        if (raisingEnabled) raiseLastWallMs = raiseWallNowMs();
-        else raiseLastWallMs = 0;
-        raiseSavedWallMs = 0;
+        anchorRaiseClockNow();
         hideTimeBubble();
         savePrefs();
         MessageBoxW(msgHwnd, L"已恢复上次备份的养成进度。", L"恢复备份", MB_OK | MB_ICONINFORMATION);
@@ -3856,13 +4299,12 @@ struct App {
         if (raisingEnabled) {
             updateRaiseClock(false);
             raisingEnabled = false;
-            raiseLastWallMs = 0;
-            raiseSavedWallMs = 0;
+            anchorRaiseClockNow();
             raiseHoldArmed = false;
             hideTimeBubble();
         } else {
             raisingEnabled = true;
-            raiseLastWallMs = raiseWallNowMs();
+            anchorRaiseClockNow();
             raiseSavedWallMs = raiseLastWallMs;
             hideTimeBubble();
         }
@@ -3875,17 +4317,34 @@ struct App {
         updateRaiseClock(false);
         const RaiseFood& food = kRaiseFoods[foodIndex];
         if (raiseBalance() < food.price) return;
-        RaiseProgress before = raiseProgressFor(raiseTotalXp);
-        if (before.level >= kRaiseMaxLevel) return;
         ensureRaiseDay();
         raiseSpent += food.price;
-        raiseTotalXp += food.exp;
+        unsigned long long overflowXp = 0;
+        const unsigned long long maxTotalXp = raiseTotalXpForMaxLevel();
+        if (raiseTotalXp >= maxTotalXp) {
+            // Normalize legacy totals above the cap without paying coins for old excess.
+            raiseTotalXp = maxTotalXp;
+            overflowXp = food.exp;
+        } else {
+            const unsigned long long nextXp = raiseTotalXp + food.exp;
+            overflowXp = nextXp > maxTotalXp ? nextXp - maxTotalXp : 0ULL;
+            raiseTotalXp = nextXp > maxTotalXp ? maxTotalXp : nextXp;
+        }
+        unsigned long long overflowCoins = 0;
+        if (overflowXp > 0) {
+            const unsigned long long halfUnits = overflowXp + raiseXpCoinCarry;
+            overflowCoins = halfUnits / 2;
+            raiseXpCoinCarry = static_cast<unsigned>(halfUnits % 2);
+            raiseBonusMoney += overflowCoins;
+        }
         ++raiseFeedTotal;
         ++raiseFoodCounts[foodIndex];
         ++raiseDailyFeedCount;
         double toastNow = nowMs();
         raiseToastText = std::wstring(food.name) + L"  +" + std::to_wstring(food.exp) + L" 经验  -" +
                          std::to_wstring(food.price) + L" 元";
+        if (overflowXp > 0)
+            raiseToastText += L"  溢出 +" + std::to_wstring(overflowCoins) + L" 金币";
         raiseToastStartMs = toastNow;
         raiseToastUntilMs = toastNow + 950.0;
         savePrefs();
@@ -3960,11 +4419,12 @@ struct App {
                 unsigned long long shownBalance = raiseBalance();
                 bool toastAnim = now < raiseToastUntilMs + 100.0;
                 if (toastAnim || shownSec != raisePanelLastSecond || shownBalance != raisePanelLastBalance ||
-                    raiseTotalXp != raisePanelLastXp) {
+                    raiseTotalXp != raisePanelLastXp || raisePinnedTask != raisePanelLastPinned) {
                     if (showRaisePanel(now, true, raisePanelFadeAlpha)) {
                         raisePanelLastSecond = shownSec;
                         raisePanelLastBalance = shownBalance;
                         raisePanelLastXp = raiseTotalXp;
+                        raisePanelLastPinned = raisePinnedTask;
                     }
                 }
                 raisePanelRefreshMs = now + (toastAnim ? std::max(1.0, 1000.0 / std::clamp(monHz, 30, 360)) : 200.0);
@@ -4019,6 +4479,7 @@ struct App {
             raisePanelLastSecond = raiseActiveMs / 1000ULL;
             raisePanelLastBalance = raiseBalance();
             raisePanelLastXp = raiseTotalXp;
+            raisePanelLastPinned = raisePinnedTask;
         }
     }
 
@@ -4403,6 +4864,7 @@ struct App {
         raisePanelBase.clear();
         raisePanelBaseW = raisePanelBaseH = 0;
         raisePanelLastSecond = raisePanelLastBalance = raisePanelLastXp = ~0ULL;
+        raisePanelLastPinned = -2;
         raiseFeedLayoutValid = false;
         raisePanelClickX.store(-1, std::memory_order_relaxed);
         raisePanelClickY.store(-1, std::memory_order_relaxed);
@@ -4614,8 +5076,12 @@ struct App {
     bool drawRaisePanel(const RaiseProgress& prog, bool reuseBase, int layerAlpha = 255) {
         if (!timeTipWin.hwnd() || !catWin.visible()) return false;
         const double s = std::max(0.5, dpiScale);
-        int W = std::max(260, static_cast<int>(std::lround(324.0 * s)));
-        int H = std::max(150, static_cast<int>(std::lround(188.0 * s)));
+        const auto px = [s](double dip) { return static_cast<int>(std::lround(dip * s)); };
+        // 360×296：标题栏下方插入一条 40 DIP 的置顶任务条（画在缓存底图之上），
+        // 原有统计、好感度条、投喂区整体下移 kPinShift；毛玻璃与透明度参数保持不变。
+        constexpr double kPinShift = 48.0;
+        int W = px(360.0);
+        int H = px(248.0 + kPinShift);
         int x = 0, y = 0;
         uint32_t* dst = nullptr;
         bool lightGlass = false;
@@ -4704,8 +5170,11 @@ struct App {
                 ctx.moveTo(rx, ry); ctx.lineTo(rx + rw, ry); ctx.lineTo(rx + rw, ry + rh); ctx.lineTo(rx, ry + rh);
                 ctx.closePath(); ctx.fill();
             };
-            fillRect(std::lround(18.0 * s), std::lround(30.0 * s), std::lround((W / s) - 36.0 * s), std::max(1.0, s),
-                     cat::RGBA{static_cast<uint8_t>(textR), static_cast<uint8_t>(textG), static_cast<uint8_t>(textB), 38});
+            const cat::RGBA hairline{static_cast<uint8_t>(textR), static_cast<uint8_t>(textG), static_cast<uint8_t>(textB), 38};
+            const cat::RGBA accentBar = lightGlass ? cat::RGBA{224, 130, 58, 255} : cat::RGBA{248, 170, 96, 255};
+            fillRect(std::lround(20.0 * s), std::lround(10.0 * s), std::max(1.0, 3.0 * s), std::lround(19.0 * s), accentBar);
+            fillRect(std::lround(20.0 * s), std::lround(40.0 * s), std::max(1.0, static_cast<double>(W) - 40.0 * s), std::max(1.0, s), hairline);
+            fillRect(std::lround(20.0 * s), std::lround((174.0 + kPinShift) * s), std::max(1.0, static_cast<double>(W) - 40.0 * s), std::max(1.0, s), hairline);
             static const char* const clockArt[16] = {
                 "................",".....KKKKKK.....","...KKCCCCCCKK...","..KCCCCCCCCCCK..","..KCCCWWCCCCCCK.",
                 ".KCCCCWWCCCCCCCK",".KCCCCWCCCCCCCCK",".KCCCCWWWWWCCCCK",".KCCCCCCCCCCCCK.",".KCCCCCCCCCCCCK.",
@@ -4754,20 +5223,14 @@ struct App {
                     }
                 }
             };
-            drawArt(clockArt, 14.0 * s, 33.0 * s, 1.75 * s);
-            drawArt(coinArt,  14.0 * s, 66.0 * s, 1.75 * s);
-            drawArt(heartArt, 14.0 * s, 103.0 * s, 2.0 * s);
+            drawArt(clockArt, 16.0 * s, (52.0 + kPinShift) * s, 1.75 * s);
+            drawArt(coinArt,  16.0 * s, (90.0 + kPinShift) * s, 1.75 * s);
+            drawArt(heartArt, 16.0 * s, (122.0 + kPinShift) * s, 2.0 * s);
             // Direct-feeding strip: eight clickable pixel food buttons in the
             // same frosted panel. The actual click is resolved by the gesture
             // controller from the global mouse hook.
-            auto feedPx = [&](double dip) { return static_cast<int>(std::lround(dip * s)); };
-            int slot = feedPx(36.0), iconPx = feedPx(28.0);
-            int stripX = (W - slot * 8) / 2, stripY = feedPx(148.0);
-            for (int xx = feedPx(18.0); xx < W - feedPx(18.0); ++xx) {
-                size_t di = static_cast<size_t>(feedPx(143.0)) * W + xx;
-                uint32_t bg = dst[di];
-                dst[di] = (bg & 0xFF000000u) | ((bg & 0x00FEFEFEu) >> 1);
-            }
+            int slot = px(38.0), iconPx = px(30.0);
+            int stripX = (W - slot * 8) / 2, stripY = px(202.0 + kPinShift);
             raiseFeedLayoutValid = false;
             for (int i = 0; i < 8; ++i) {
                 int bx = stripX + i * slot, by = stripY;
@@ -4848,44 +5311,183 @@ struct App {
                                FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
         };
+        HFONT eyebrowFont = makeFont(13.0, FW_SEMIBOLD);
         HFONT titleFont = makeFont(15.0, FW_SEMIBOLD);
-        HFONT labelFont = makeFont(15.0, FW_MEDIUM);
-        HFONT valueFont = makeFont(16.0, FW_SEMIBOLD);
+        HFONT toastFont = makeFont(12.5, FW_SEMIBOLD);
+        HFONT labelFont = makeFont(14.0, FW_MEDIUM);
+        HFONT valueFont = makeFont(21.0, FW_SEMIBOLD);
+        HFONT detailFont = makeFont(13.0, FW_SEMIBOLD);
         HFONT levelFont = makeFont(20.0, FW_BOLD);
+        HFONT sectionFont = makeFont(13.0, FW_SEMIBOLD);
+        HFONT hintFont = makeFont(12.0, FW_MEDIUM);
+        HFONT coinFont = makeFont(15.0, FW_SEMIBOLD);
+        HFONT pinLabelFont = makeFont(10.5, FW_SEMIBOLD);
+        HFONT pinNameFont = makeFont(13.5, FW_SEMIBOLD);
+        HFONT pinStatusFont = makeFont(11.5, FW_SEMIBOLD);
         COLORREF ink = RGB(textR, textG, textB);
-        auto px = [&](double dip) { return static_cast<int>(std::lround(dip * s)); };
-        std::wstring panelTitle = L"养成模式 · " + std::wstring(raiseTitleFor(prog.level));
+        COLORREF muted = lightGlass ? RGB(86, 95, 111) : RGB(198, 207, 221);
+        COLORREF accent = lightGlass ? RGB(126, 71, 12) : RGB(255, 200, 128);
+
+        // Dynamic affection progress bar, drawn over the cached glass so the
+        // cached background (and the opacity-adjustable frosted material) stays untouched.
+        auto& barCanvas = timeTipWin.canvas();
+        barCanvas.resetState();
+        const double barX = px(58.0), barY = px(154.0 + kPinShift);
+        const double barW = std::max(1.0, static_cast<double>(W - px(58.0) - px(20.0)));
+        const double barH = std::max(3.0, 4.0 * s);
+        auto capsule = [&](double rx, double ry, double rw, double rh, cat::RGBA col) {
+            if (rw <= 0.0 || rh <= 0.0) return;
+            const double r = rh * 0.5;
+            barCanvas.setFillStyle(col);
+            barCanvas.beginPath();
+            if (rw <= rh) {
+                barCanvas.arc(rx + rw * 0.5, ry + r, rw * 0.5, 0.0, 6.283185307179586);
+            } else {
+                barCanvas.moveTo(rx + r, ry);
+                barCanvas.lineTo(rx + rw - r, ry);
+                barCanvas.arc(rx + rw - r, ry + r, r, -1.5707963267948966, 1.5707963267948966);
+                barCanvas.lineTo(rx + r, ry + rh);
+                barCanvas.arc(rx + r, ry + r, r, 1.5707963267948966, 4.71238898038469);
+            }
+            barCanvas.closePath();
+            barCanvas.fill();
+        };
+        capsule(barX, barY, barW, barH,
+                cat::RGBA{static_cast<uint8_t>(textR), static_cast<uint8_t>(textG), static_cast<uint8_t>(textB), 42});
+        const double xpRatio = prog.need > 0
+            ? std::clamp(static_cast<double>(prog.exp) / static_cast<double>(prog.need), 0.0, 1.0)
+            : 0.0;
+        if (xpRatio > 0.0) {
+            const cat::RGBA fillColor = lightGlass ? cat::RGBA{214, 126, 58, 255} : cat::RGBA{250, 174, 102, 255};
+            capsule(barX, barY, std::min(barW, std::max(barH, barW * xpRatio)), barH, fillColor);
+        }
+
+        constexpr UINT lineV = DT_SINGLELINE | DT_VCENTER;
+
+        // 置顶任务条：画在缓存毛玻璃之上（底图 raisePanelBase 不含它），
+        // 切换置顶或每日进度变化只重绘这一层，底图与毛玻璃参数保持不变。
+        {
+            const double sx = 20.0 * s, sy = 48.0 * s;
+            const double sw = std::max(1.0, static_cast<double>(W) - 40.0 * s), sh = 40.0 * s;
+            const bool hasPin = raisePinnedTask >= 0 && raisePinnedTask < static_cast<int>(std::size(kRaiseDailyTasks));
+            auto roundRect = [&](double rx, double ry, double rw, double rh, double rad, cat::RGBA col) {
+                if (rw <= 0.0 || rh <= 0.0) return;
+                const double r = std::min(rad, std::min(rw, rh) * 0.5);
+                const double halfPi = 1.5707963267948966;
+                barCanvas.setFillStyle(col);
+                barCanvas.beginPath();
+                barCanvas.moveTo(rx + r, ry);
+                barCanvas.lineTo(rx + rw - r, ry);
+                barCanvas.arc(rx + rw - r, ry + r, r, -halfPi, 0.0);
+                barCanvas.lineTo(rx + rw, ry + rh - r);
+                barCanvas.arc(rx + rw - r, ry + rh - r, r, 0.0, halfPi);
+                barCanvas.lineTo(rx + r, ry + rh);
+                barCanvas.arc(rx + r, ry + rh - r, r, halfPi, 2.0 * halfPi);
+                barCanvas.lineTo(rx, ry + r);
+                barCanvas.arc(rx + r, ry + r, r, 2.0 * halfPi, 3.0 * halfPi);
+                barCanvas.closePath();
+                barCanvas.fill();
+            };
+            const cat::RGBA pinFill = hasPin
+                ? (lightGlass ? cat::RGBA{255, 241, 223, 214} : cat::RGBA{248, 170, 96, 36})
+                : (lightGlass ? cat::RGBA{37, 48, 79, 16} : cat::RGBA{255, 255, 255, 16});
+            const cat::RGBA pinBorder = hasPin
+                ? (lightGlass ? cat::RGBA{220, 143, 78, 105} : cat::RGBA{248, 170, 96, 92})
+                : (lightGlass ? cat::RGBA{37, 48, 79, 42} : cat::RGBA{255, 255, 255, 38});
+            roundRect(sx, sy, sw, sh, 12.0 * s, pinBorder);
+            roundRect(sx + s, sy + s, sw - 2.0 * s, sh - 2.0 * s, 11.0 * s, pinFill);
+            const cat::RGBA pinGlyph = hasPin
+                ? (lightGlass ? cat::RGBA{203, 112, 44, 255} : cat::RGBA{255, 206, 146, 255})
+                : (lightGlass ? cat::RGBA{112, 122, 146, 255} : cat::RGBA{176, 188, 210, 255});
+            const double gx = sx + 13.0 * s, gy = sy + 11.0 * s, gw = 12.0 * s, gh = 18.0 * s;
+            barCanvas.setFillStyle(pinGlyph);
+            barCanvas.beginPath();
+            barCanvas.moveTo(gx, gy);
+            barCanvas.lineTo(gx + gw, gy);
+            barCanvas.lineTo(gx + gw, gy + gh);
+            barCanvas.lineTo(gx + gw * 0.5, gy + gh * 0.72);
+            barCanvas.lineTo(gx, gy + gh);
+            barCanvas.closePath();
+            barCanvas.fill();
+
+            const int pinTextX = static_cast<int>(std::lround(sx + 34.0 * s));
+            const int pinRight = static_cast<int>(std::lround(sx + sw - 12.0 * s));
+            const int pinTop = static_cast<int>(std::lround(sy));
+            const int statusW = px(128.0);
+            const int nameW = std::max(px(24.0), (pinRight - statusW - px(6.0)) - pinTextX);
+            blendText(L"置顶任务", pinTextX, pinTop + px(4.0), px(150.0), px(14.0), pinLabelFont,
+                      DT_LEFT | lineV, accent);
+            if (hasPin) {
+                const size_t ti = static_cast<size_t>(raisePinnedTask);
+                const auto& task = kRaiseDailyTasks[ti];
+                const bool done = raiseDailyTaskDone(ti);
+                const bool claimed = (raiseDailyMask & (1u << raisePinnedTask)) != 0;
+                const unsigned long long target = task.kind == 0 ? task.target : task.target / 60000ULL;
+                const unsigned long long value = task.kind == 0 ? raiseDailyFeedCount : raiseDailyActiveMs / 60000ULL;
+                std::wstring status;
+                if (claimed) status = L"已领取 · +" + std::to_wstring(task.reward) + L" 金币";
+                else if (done) status = L"已完成 · +" + std::to_wstring(task.reward) + L" 金币";
+                else status = std::to_wstring(std::min(value, target)) + L" / " + std::to_wstring(target) +
+                              L" · +" + std::to_wstring(task.reward) + L" 金币";
+                blendText(task.name, pinTextX, pinTop + px(17.0), nameW, px(19.0), pinNameFont,
+                          DT_LEFT | lineV | DT_END_ELLIPSIS, ink);
+                blendText(status, pinRight - statusW, pinTop + px(17.0), statusW, px(19.0), pinStatusFont,
+                          DT_RIGHT | lineV, (done && !claimed) ? accent : muted);
+            } else {
+                blendText(L"还没有置顶任务", pinTextX, pinTop + px(17.0), nameW, px(19.0), pinNameFont,
+                          DT_LEFT | lineV, ink);
+                blendText(L"在托盘菜单选择", pinRight - statusW, pinTop + px(17.0), statusW, px(19.0),
+                          pinStatusFont, DT_RIGHT | lineV, muted);
+            }
+        }
+
+        const int titleX = px(126.0), titleW = W - px(146.0);
+        blendText(L"养成模式", px(32.0), px(8.0), px(96.0), px(24.0), eyebrowFont,
+                  DT_LEFT | lineV, muted);
         double paintNow = nowMs();
         if (!raiseToastText.empty() && paintNow >= raiseToastStartMs && paintNow < raiseToastUntilMs) {
             double tt = std::clamp((paintNow - raiseToastStartMs) / 950.0, 0.0, 1.0);
-            int rise = px(5.0 - 4.0 * tt);
-            COLORREF gold = RGB(255, static_cast<int>(214 + 22 * std::sin(tt * 3.14159)), 112);
-            blendText(raiseToastText, px(12.0), rise, W - px(24.0), px(25.0), titleFont,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE, lightGlass ? RGB(126, 71, 12) : gold);
+            int rise = px(3.0 * tt);
+            blendText(raiseToastText, titleX, px(8.0) - rise, titleW, px(24.0), toastFont,
+                      DT_RIGHT | lineV, accent);
         } else {
-            blendText(panelTitle, 0, px(5.0), W, px(23.0), titleFont, DT_CENTER | DT_VCENTER | DT_SINGLELINE, ink);
+            blendText(raiseTitleFor(prog.level), titleX, px(8.0), titleW, px(24.0), titleFont,
+                      DT_RIGHT | lineV, accent);
         }
-        int labelX = px(54.0), labelW = px(76.0);
-        blendText(L"养成总时间", labelX, px(33.0), labelW, px(29.0), labelFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ink);
-        blendText(L"金钱", labelX, px(66.0), labelW, px(29.0), labelFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ink);
-        blendText(L"好感度", labelX, px(100.0), labelW, px(38.0), labelFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ink);
-        int valueX = px(128.0), valueW = W - valueX - px(12.0);
+
+        int labelX = px(58.0), labelW = px(96.0);
+        int valueX = px(140.0), valueW = W - valueX - px(20.0);
+        blendText(L"养成时长", labelX, px(48.0 + kPinShift), labelW, px(38.0), labelFont, DT_LEFT | lineV, ink);
+        blendText(L"金钱", labelX, px(86.0 + kPinShift), labelW, px(38.0), labelFont, DT_LEFT | lineV, ink);
+        blendText(L"好感度", labelX, px(124.0 + kPinShift), labelW, px(24.0), labelFont, DT_LEFT | lineV, ink);
         unsigned long long totalSec = raiseActiveMs / 1000ULL;
         wchar_t timeText[96]{};
         swprintf_s(timeText, L"%02llu:%02llu:%02llu", totalSec / 3600ULL, (totalSec / 60ULL) % 60ULL, totalSec % 60ULL);
-        blendText(timeText, valueX, px(33.0), valueW, px(29.0), valueFont, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, ink);
-        blendText(std::to_wstring(raiseBalance()) + L" 元", valueX, px(66.0), valueW, px(29.0), valueFont,
-                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE, ink);
-        blendText(L"(" + std::to_wstring(prog.exp) + L"/" + std::to_wstring(prog.need) + L") 经验",
-                  valueX, px(100.0), valueW, px(38.0), valueFont, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, ink);
-        blendText(L"¥", px(14.0), px(66.0), px(28.0), px(28.0), valueFont,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE, RGB(94, 59, 24));
-        blendText(std::to_wstring(prog.level), px(14.0), px(103.0), px(32.0), px(32.0), levelFont,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE, RGB(255, 255, 255));
+        blendText(timeText, valueX, px(48.0 + kPinShift), valueW, px(38.0), valueFont, DT_RIGHT | lineV, ink);
+        blendText(std::to_wstring(raiseBalance()) + L" 元", valueX, px(86.0 + kPinShift), valueW, px(38.0), valueFont,
+                  DT_RIGHT | lineV, ink);
+        blendText(std::to_wstring(prog.exp) + L" / " + std::to_wstring(prog.need) + L" 经验",
+                  valueX, px(124.0 + kPinShift), valueW, px(24.0), detailFont, DT_RIGHT | lineV, ink);
+        blendText(L"¥", px(16.0), px(90.0 + kPinShift), px(28.0), px(28.0), coinFont,
+                  DT_CENTER | lineV, RGB(94, 59, 24));
+        blendText(std::to_wstring(prog.level), px(16.0), px(122.0 + kPinShift), px(32.0), px(32.0), levelFont,
+                  DT_CENTER | lineV, RGB(255, 255, 255));
+        blendText(L"快捷投喂", px(20.0), px(180.0 + kPinShift), px(120.0), px(20.0), sectionFont, DT_LEFT | lineV, ink);
+        blendText(L"点击图标喂食", px(140.0), px(180.0 + kPinShift), W - px(140.0) - px(20.0), px(20.0), hintFont,
+                  DT_RIGHT | lineV, muted);
+        if (eyebrowFont) DeleteObject(eyebrowFont);
         if (titleFont) DeleteObject(titleFont);
+        if (toastFont) DeleteObject(toastFont);
         if (labelFont) DeleteObject(labelFont);
         if (valueFont) DeleteObject(valueFont);
+        if (detailFont) DeleteObject(detailFont);
         if (levelFont) DeleteObject(levelFont);
+        if (sectionFont) DeleteObject(sectionFont);
+        if (hintFont) DeleteObject(hintFont);
+        if (coinFont) DeleteObject(coinFont);
+        if (pinLabelFont) DeleteObject(pinLabelFont);
+        if (pinNameFont) DeleteObject(pinNameFont);
+        if (pinStatusFont) DeleteObject(pinStatusFont);
         ReleaseDC(nullptr, screen);
         bool ok = timeTipWin.present(x, y, static_cast<uint8_t>(std::clamp(layerAlpha, 0, 255)));
         if (!ok) timeTipWin.hide(false);
@@ -5363,6 +5965,9 @@ struct App {
             }
             return;
         }
+        // Capture the last active slice before suspending, and rebase when
+        // resuming, so user pause and fullscreen auto-silence never accrue.
+        if (raisingEnabled) updateRaiseClock(false);
         suspended = wantSuspend;
         dragging = false;
         fileDragging = false;
@@ -6608,6 +7213,7 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app->updateBusy.store(false);
                 g_app->updateTrayTip(L"猫猫光标");
                 auto result = static_cast<catup::Result>(wp);
+                g_app->updateLastResult.store(static_cast<int>(result));
                 if (result == catup::Ready) {
                     std::wstring msg = L"新版本 v" + g_app->updateReadyVersion + L" 已下载并通过完整性校验。\n\n是否立即重启并切换到新版本？\n养成的进度、金币与装扮都会保留。";
                     if (MessageBoxW(hwnd, msg.c_str(), L"小猫光标 · 更新已就绪", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES) {
@@ -6622,6 +7228,13 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         MessageBoxW(hwnd, L"本次更新失败：当前线路不可用，或下载校验未通过。\n\n可以切换到“官方 GitHub”或“国内镜像 GitHub”重试。", L"小猫光标 · 软件更新", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
                     }
                 }
+            }
+            return 0;
+        case WM_APP_BRIDGE:
+            if (lp) {
+                auto* req = reinterpret_cast<BridgeRequest*>(lp);
+                req->response = g_app ? g_app->handleBridgeRequest(*req) : "{\"ok\":false,\"error\":\"app unavailable\"}";
+                if (req->done) SetEvent(req->done);
             }
             return 0;
         case WM_APP_GUARD_DEAD:
@@ -6803,13 +7416,14 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         break;
                     case IDM_AUTOSTART:
                         if (!setAutoStart(!isAutoStartEnabled()))
-                            MessageBoxW(hwnd, L"设置开机自启动失败（注册表写入被拒绝）。", L"CatCursor", MB_OK | MB_ICONWARNING);
+                            MessageBoxW(hwnd, L"设置开机自启动失败（无法更新计划任务，请确认程序以管理员身份运行）。", L"CatCursor", MB_OK | MB_ICONWARNING);
                         break;
                     case IDM_TRAY_SETTINGS:
                         ShellExecuteW(hwnd, L"open", L"ms-settings:taskbar", nullptr, nullptr, SW_SHOWNORMAL);
                         break;
                     case IDM_TOGGLE:      g_app->togglePause(); break;
-                    case IDM_EXIT:        DestroyWindow(hwnd); break;
+                    case IDM_OPEN_PANEL:  g_app->openControlPanelWindow(); break;
+        case IDM_EXIT:        DestroyWindow(hwnd); break;
                     default: {
                         UINT code = LOWORD(wp);
                         if (code == IDM_RAISE_BACKUP) {
@@ -6823,6 +7437,10 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         } else if (code >= IDM_RAISE_DAILY_BASE &&
                                    code < IDM_RAISE_DAILY_BASE + static_cast<UINT>(std::size(kRaiseDailyTasks))) {
                             g_app->claimRaiseDailyTask(code - IDM_RAISE_DAILY_BASE);
+                        } else if (code >= IDM_RAISE_PIN_BASE &&
+                                   code <= IDM_RAISE_PIN_BASE + static_cast<UINT>(std::size(kRaiseDailyTasks))) {
+                            g_app->setRaisePinnedTask(static_cast<int>(code - IDM_RAISE_PIN_BASE) - 1);
+                            redrawNow = true;
                         } else if (code >= IDM_RAISE_PANEL_OPACITY_BASE &&
                             code < IDM_RAISE_PANEL_OPACITY_BASE + static_cast<UINT>(std::size(kRaisePanelOpacityValues))) {
                             g_app->setRaisePanelOpacity(kRaisePanelOpacityValues[code - IDM_RAISE_PANEL_OPACITY_BASE]);
@@ -7375,6 +7993,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->raiseLastWallMs = 1798380000123ULL;
         wApp->raiseSpent = 2ULL;
         wApp->raiseTotalXp = 108ULL;
+        wApp->raiseXpCoinCarry = 1;
         wApp->raisePanelOpacity = 60;
         wApp->longPressTime = false;
 
@@ -7404,6 +8023,7 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->raiseLastWallMs != wApp->raiseLastWallMs ||
             rFile->raiseSpent != wApp->raiseSpent ||
             rFile->raiseTotalXp != wApp->raiseTotalXp ||
+            rFile->raiseXpCoinCarry != wApp->raiseXpCoinCarry ||
             rFile->raisePanelOpacity != wApp->raisePanelOpacity) {
             prefsOk = false;
         }
@@ -7433,10 +8053,20 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->raiseLastWallMs != wApp->raiseLastWallMs ||
             rReg->raiseSpent != wApp->raiseSpent ||
             rReg->raiseTotalXp != wApp->raiseTotalXp ||
+            rReg->raiseXpCoinCarry != wApp->raiseXpCoinCarry ||
             rReg->raisePanelOpacity != wApp->raisePanelOpacity) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
+        const std::wstring autoStartXml =
+            buildAutoStartTaskXml(L"C:\\Test & Tools\\CatCursor.exe", L"ROG\\Rain");
+        if (autoStartXml.find(L"<LogonTrigger>") == std::wstring::npos ||
+            autoStartXml.find(L"<RunLevel>HighestAvailable</RunLevel>") == std::wstring::npos ||
+            autoStartXml.find(L"<Arguments>--task</Arguments>") == std::wstring::npos ||
+            autoStartXml.find(L"<Command>C:\\Test &amp; Tools\\CatCursor.exe</Command>") == std::wstring::npos ||
+            autoStartXml.find(L"<UserId>ROG\\Rain</UserId>") == std::wstring::npos) {
+            prefsOk = false;
+        }
     }
 
     // Verify the sleep delay presets and the one-click "取消小猫睡觉" switch.
@@ -8094,14 +8724,23 @@ int runSelfTest(HINSTANCE hInst) {
         for (int lv = 1; lv < kRaiseMaxLevel; ++lv) {
             unsigned long long a = raiseNeedForLevel(lv);
             unsigned long long b = raiseNeedForLevel(lv + 1);
-            if (b != static_cast<unsigned long long>(std::llround(static_cast<double>(a) * 1.15))) raisingOk = false;
+            if (b != a + static_cast<unsigned long long>(kRaiseLevelNeedStep)) raisingOk = false;
         }
         RaiseProgress p2 = raiseProgressFor(50);
         if (p2.level != 2 || p2.exp != 0 || p2.need != raiseNeedForLevel(2)) raisingOk = false;
         if (raiseProgressFor(49).level != 1 || raiseProgressFor(49).exp != 49) raisingOk = false;
         if (raiseProgressFor(50 + p2.need).level != 3) raisingOk = false;
         if (raiseProgressFor(1000000000ULL).level != kRaiseMaxLevel) raisingOk = false;
+        const unsigned long long totalToMaxLevel = raiseTotalXpForMaxLevel();
+        if (totalToMaxLevel != 22436ULL ||
+            raiseProgressFor(totalToMaxLevel - 1).level != kRaiseMaxLevel - 1 ||
+            raiseProgressFor(totalToMaxLevel).level != kRaiseMaxLevel) raisingOk = false;
         if (std::size(kRaiseFoods) < 8) raisingOk = false;
+        if (std::size(kRaiseDailyTasks) != 5) raisingOk = false;
+        if (std::wstring(kRaiseDailyTasks[3].name) != L"今日投喂 5 次" || kRaiseDailyTasks[3].kind != 0 ||
+            kRaiseDailyTasks[3].target != 5 || kRaiseDailyTasks[3].reward != 30) raisingOk = false;
+        if (std::wstring(kRaiseDailyTasks[4].name) != L"今日陪伴 60 分钟" || kRaiseDailyTasks[4].kind != 1 ||
+            kRaiseDailyTasks[4].target != 3600000ULL || kRaiseDailyTasks[4].reward != 40) raisingOk = false;
         for (size_t i = 0; i < std::size(kRaiseFoods); ++i) {
             if (i > 0 && (kRaiseFoods[i].price <= kRaiseFoods[i - 1].price ||
                           kRaiseFoods[i].exp <= kRaiseFoods[i - 1].exp)) raisingOk = false;
@@ -8111,7 +8750,7 @@ int runSelfTest(HINSTANCE hInst) {
         }
         {
             // Version-independent raising progress file must round-trip every
-            // progress field, including the wall anchor used for offline time.
+            // persisted progress field, including the informational wall stamp.
             std::wstring storePath = getExeDir() + L"\\build\\selftest_raise_progress.ini";
             CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
             DeleteFileW(storePath.c_str());
@@ -8121,6 +8760,7 @@ int runSelfTest(HINSTANCE hInst) {
             s->raiseLastWallMs = 1798380000123ULL;
             s->raiseSpent = 17ULL;
             s->raiseTotalXp = 4321ULL;
+            s->raiseXpCoinCarry = 1;
             s->raisePanelOpacity = 40;
             s->raiseBonusMoney = 123ULL;
             s->raiseFeedTotal = 77ULL;
@@ -8131,6 +8771,7 @@ int runSelfTest(HINSTANCE hInst) {
             s->raiseDailyMask = 3U;
             s->raiseDailyActiveMs = 456789ULL;
             s->raiseDailyFeedCount = 4U;
+            s->raisePinnedTask = 3;
             if (!s->saveRaiseProgressStore(storePath)) raisingOk = false;
             auto r = std::make_unique<App>();
             r->raisingEnabled = false; r->raiseActiveMs = 0; r->raiseLastWallMs = 0;
@@ -8139,11 +8780,12 @@ int runSelfTest(HINSTANCE hInst) {
                 !r->raisingEnabled || r->raiseActiveMs != s->raiseActiveMs ||
                 r->raiseLastWallMs != s->raiseLastWallMs || r->raiseSpent != s->raiseSpent ||
                 r->raiseTotalXp != s->raiseTotalXp || r->raisePanelOpacity != 40 ||
+                r->raiseXpCoinCarry != 1 ||
                 r->raiseBonusMoney != 123ULL || r->raiseFeedTotal != 77ULL ||
                 r->raiseFoodCounts[0] != 5ULL || r->raiseFoodCounts[7] != 11ULL ||
                 r->raiseAchievementMask != 0x55ULL || r->raiseDailyDay != 20261228U ||
                 r->raiseDailyMask != 3U || r->raiseDailyActiveMs != 456789ULL ||
-                r->raiseDailyFeedCount != 4U) raisingOk = false;
+                r->raiseDailyFeedCount != 4U || r->raisePinnedTask != 3) raisingOk = false;
             // Turning the mode off is also durable: time must not resume after restart.
             s->raisingEnabled = false;
             s->raiseLastWallMs = 0;
@@ -8152,10 +8794,75 @@ int runSelfTest(HINSTANCE hInst) {
             r2->raisingEnabled = true;
             if (!r2->loadRaiseProgressStore(storePath) || r2->raisingEnabled) raisingOk = false;
             DeleteFileW(storePath.c_str());
+            // Older save files have no pinned_task key: they must load as "nothing pinned".
+            std::wstring legacyPath = getExeDir() + L"\\build\\selftest_raise_legacy.ini";
+            {
+                std::ofstream lf(std::filesystem::path(legacyPath), std::ios::binary | std::ios::trunc);
+                lf << "schema=1\nraising_enabled=1\nactive_ms=120000\nlast_wall_ms=1000\nspent=0\ntotal_xp=0\n";
+            }
+            auto legacy = std::make_unique<App>();
+            legacy->raisePinnedTask = 2;
+            if (!legacy->loadRaiseProgressStore(legacyPath) || legacy->raisePinnedTask != -1 ||
+                legacy->raiseActiveMs != 120000ULL) raisingOk = false;
+            DeleteFileW(legacyPath.c_str());
+        }
+
+        {
+            // Regression coverage for the 1.1.3 companionship-time fix. Live
+            // accrual must use the session-only awake anchor, never the saved
+            // wall timestamp, and paused time must not accrue on resume.
+            auto c = std::make_unique<App>();
+            auto prepare = [&](unsigned long long active, unsigned long long daily) {
+                c->raisingEnabled = true;
+                c->suspended = false;
+                c->raiseActiveMs = active;
+                c->raiseDailyActiveMs = daily;
+                c->raiseDailyDay = App::raiseLocalDayKey();
+                c->raiseLastWallMs = App::raiseWallNowMs();
+                c->raiseLastAwakeMs = App::raiseAwakeNowMs();
+                c->raiseSavedWallMs = App::raiseWallNowMs();
+            };
+            // A wall gap (closing the app) while the awake anchor is current
+            // must not become companionship time. Tiny scheduling delay is fine.
+            prepare(100000ULL, 50000ULL);
+            c->raiseLastWallMs = App::raiseWallNowMs() - 3600000ULL;
+            c->updateRaiseClock(false);
+            if (c->raiseActiveMs - 100000ULL >= 5000ULL ||
+                c->raiseDailyActiveMs - 50000ULL != c->raiseActiveMs - 100000ULL) raisingOk = false;
+            // Updating from a legacy loaded state has no awake anchor yet. The
+            // first update establishes it instead of trusting the old wall time.
+            prepare(120000ULL, 60000ULL);
+            c->raiseLastWallMs = App::raiseWallNowMs() - 3600000ULL;
+            c->raiseLastAwakeMs = 0;
+            c->updateRaiseClock(false);
+            if (c->raiseActiveMs != 120000ULL || c->raiseDailyActiveMs != 60000ULL) raisingOk = false;
+            // The process-start anchor discards the whole closed interval.
+            prepare(130000ULL, 70000ULL);
+            c->raiseLastWallMs = App::raiseWallNowMs() - 7200000ULL;
+            c->anchorRaiseClockNow();
+            c->raiseSavedWallMs = App::raiseWallNowMs();
+            c->updateRaiseClock(false);
+            if (c->raiseActiveMs - 130000ULL >= 5000ULL ||
+                c->raiseDailyActiveMs - 70000ULL != c->raiseActiveMs - 130000ULL) raisingOk = false;
+            // Normal awake time still accrues into both lifetime and today.
+            prepare(200000ULL, 100000ULL);
+            c->raiseLastAwakeMs = App::raiseAwakeNowMs() - 1500ULL;
+            c->updateRaiseClock(false);
+            const unsigned long long gained = c->raiseActiveMs - 200000ULL;
+            if (gained < 1400ULL || c->raiseDailyActiveMs - 100000ULL != gained) raisingOk = false;
+            // User pause / fullscreen auto-silence and its resume gap add zero.
+            prepare(300000ULL, 150000ULL);
+            c->suspended = true;
+            c->raiseLastAwakeMs = App::raiseAwakeNowMs() - 3600000ULL;
+            c->raiseLastWallMs = App::raiseWallNowMs() - 3600000ULL;
+            c->updateRaiseClock(false);
+            c->suspended = false;
+            c->updateRaiseClock(false);
+            if (c->raiseActiveMs != 300000ULL || c->raiseDailyActiveMs != 150000ULL) raisingOk = false;
         }
 
         app.raisingEnabled = true;
-        app.raiseLastWallMs = 0; app.raiseSavedWallMs = 0;
+        app.raiseLastWallMs = 0; app.raiseLastAwakeMs = 0; app.raiseSavedWallMs = 0;
         app.raiseSpent = 0; app.raiseTotalXp = 0;
         app.raiseActiveMs = 600000ULL; // 10 yuan earned
         if (app.raiseEarnedMoney() != 10 || app.raiseBalance() != 10) raisingOk = false;
@@ -8185,6 +8892,15 @@ int runSelfTest(HINSTANCE hInst) {
         if (app.raiseBonusMoney != 30 || (app.raiseAchievementMask & 1ULL) == 0) raisingOk = false;
         if (std::wstring(raiseTitleFor(1)) != L"初来乍到" || std::wstring(raiseTitleFor(10)) != L"猫语初学者" ||
             std::wstring(raiseTitleFor(80)) != L"传说级猫友") raisingOk = false;
+        // The two extra daily tasks pay +30 / +40 and never pay twice.
+        app.raiseDailyFeedCount = 5;
+        app.raiseDailyActiveMs = 3600000ULL;
+        unsigned long long bonusBeforeExtra = app.raiseBonusMoney;
+        app.claimRaiseDailyTask(3); // 今日投喂 5 次: +30
+        app.claimRaiseDailyTask(4); // 今日陪伴 60 分钟: +40
+        app.claimRaiseDailyTask(3); // duplicate claim must not pay again
+        if (app.raiseBonusMoney != bonusBeforeExtra + 70 || (app.raiseDailyMask & (1u << 3)) == 0 ||
+            (app.raiseDailyMask & (1u << 4)) == 0) raisingOk = false;
 
         app.longPressTime = false;
         app.raisingEnabled = false;
@@ -8192,8 +8908,12 @@ int runSelfTest(HINSTANCE hInst) {
         app.updateRaisePanelGesture(t, 1); // disabled: even holding left does nothing
         if (app.raisingPanelShown || app.timeTipWin.visible()) raisingOk = false;
         app.raisingEnabled = true;
-        app.raiseLastWallMs = app.raiseWallNowMs(); app.raiseSavedWallMs = app.raiseLastWallMs;
+        app.raiseLastWallMs = app.raiseWallNowMs();
+        app.raiseLastAwakeMs = app.raiseAwakeNowMs();
+        app.raiseSavedWallMs = app.raiseLastWallMs;
         app.raiseHoldArmed = false; app.raisingPanelShown.store(false); app.raisePanelDismissRequested.store(false);
+        app.setRaisePinnedTask(2); // 今日陪伴 30 分钟, drawn in the desktop panel's pinned strip
+        if (app.raisePinnedTask != 2) raisingOk = false;
         app.updateRaisePanelGesture(t, 2); // right button alone is not the opening gesture
         if (app.raisingPanelShown) raisingOk = false;
         app.updateRaisePanelGesture(t, 1); // left button just went down
@@ -8203,6 +8923,8 @@ int runSelfTest(HINSTANCE hInst) {
         app.updateRaisePanelGesture(t + kLongPressMs, 1); // left button held long enough
         if (!app.raisingPanelShown.load() || !app.timeTipWin.visible()) raisingOk = false;
         if (app.raisePanelBase.empty() || !app.raisePanelBaseW || !app.raisePanelBaseH) raisingOk = false;
+        savePremulBgraAsPng(getExeDir() + L"\\build\\raise-panel-selftest.png",
+                            app.timeTipWin.bits(), app.timeTipWin.width(), app.timeTipWin.height(), false);
         if (!app.raiseFeedLayoutValid || app.raiseFeedRects[0].right <= app.raiseFeedRects[0].left ||
             app.raiseFeedRects[7].right <= app.raiseFeedRects[0].left) raisingOk = false;
         {
@@ -8216,10 +8938,32 @@ int runSelfTest(HINSTANCE hInst) {
             app.updateRaisePanelGesture(t + kLongPressMs + 30.0, 1);
             if (!app.raisingPanelShown.load() || app.raiseTotalXp <= xpBefore ||
                 app.raiseFeedTotal != fedBefore + 1 || app.raiseToastText.empty()) raisingOk = false;
+            savePremulBgraAsPng(getExeDir() + L"\\build\\raise-panel-toast-selftest.png",
+                                app.timeTipWin.bits(), app.timeTipWin.width(), app.timeTipWin.height(), false);
             for (int icon = 0; icon < static_cast<int>(std::size(kRaiseAchievements)); ++icon) {
                 HBITMAP badge = makeRaiseAchievementIconBitmap(icon);
                 if (!badge) raisingOk = false; else DeleteObject(badge);
             }
+        }
+        {
+            // Pinned-task strip: switching / clearing the pinned daily task repaints
+            // only the dynamic layer. The cached glass base and feed hit boxes stay intact.
+            const std::vector<uint32_t> baseBeforePin = app.raisePanelBase;
+            app.setRaisePinnedTask(3); // 今日投喂 5 次
+            app.updateRaisePanelGesture(t + kLongPressMs + 60.0, 1);
+            if (!app.raisingPanelShown.load() || app.raisePinnedTask != 3 || app.raisePanelLastPinned != 3 ||
+                app.raisePanelBase != baseBeforePin) raisingOk = false;
+            savePremulBgraAsPng(getExeDir() + L"\\build\\raise-panel-pinned-selftest.png",
+                                app.timeTipWin.bits(), app.timeTipWin.width(), app.timeTipWin.height(), false);
+            app.setRaisePinnedTask(-1);
+            app.updateRaisePanelGesture(t + kLongPressMs + 90.0, 1);
+            if (app.raisePinnedTask != -1 || app.raisePanelLastPinned != -1 || app.raisePanelBase != baseBeforePin)
+                raisingOk = false;
+            savePremulBgraAsPng(getExeDir() + L"\\build\\raise-panel-unpinned-selftest.png",
+                                app.timeTipWin.bits(), app.timeTipWin.width(), app.timeTipWin.height(), false);
+            app.setRaisePinnedTask(3);
+            app.updateRaisePanelGesture(t + kLongPressMs + 120.0, 1);
+            if (app.raisePinnedTask != 3 || app.raisePanelLastPinned != 3) raisingOk = false;
         }
         const int fixedX = app.raisePanelX, fixedY = app.raisePanelY;
         const std::vector<uint32_t> fixedBase = app.raisePanelBase;
@@ -8240,11 +8984,63 @@ int runSelfTest(HINSTANCE hInst) {
         app.raisePanelDismissRequested.store(true);
         app.updateRaisePanelGesture(t + 3000.0, 0); // hook saw the fresh left-down; buttons are up now
         if (app.raisingPanelShown.load() || app.timeTipWin.visible()) raisingOk = false;
+        {
+            // Overflow XP at max level converts to coins at 0.5 coins per XP;
+            // an odd leftover XP is carried to the next feed.
+            const unsigned long long savedXp = app.raiseTotalXp, savedSpent = app.raiseSpent;
+            const unsigned long long savedActive = app.raiseActiveMs, savedFeed = app.raiseFeedTotal;
+            const unsigned long long savedLast = app.raiseLastWallMs, savedSaved = app.raiseSavedWallMs;
+            const unsigned long long savedAwake = app.raiseLastAwakeMs;
+            const unsigned long long savedDailyActive = app.raiseDailyActiveMs;
+            const unsigned long long savedFood0 = app.raiseFoodCounts[0];
+            const unsigned long long savedFood2 = app.raiseFoodCounts[2];
+            const unsigned long long savedBonus = app.raiseBonusMoney;
+            const unsigned savedDailyFeed = app.raiseDailyFeedCount, savedDailyMask = app.raiseDailyMask;
+            const unsigned savedDailyDay = app.raiseDailyDay;
+            const unsigned savedCarry = app.raiseXpCoinCarry;
+            app.raiseTotalXp = totalToMaxLevel;
+            app.raiseSpent = 0;
+            app.raiseBonusMoney = 0;
+            app.raiseXpCoinCarry = 0;
+            app.raiseActiveMs = 600000ULL; // 10 coins
+            app.raiseLastWallMs = app.raiseWallNowMs();
+            app.raiseLastAwakeMs = app.raiseAwakeNowMs();
+            app.raiseSavedWallMs = app.raiseLastWallMs;
+            app.raiseDailyDay = 0;
+            app.raiseDailyFeedCount = 0;
+            app.feedRaisingCat(2); // 猫粮: -10 coins, +15 XP -> +7 coins, carry 1 XP
+            if (app.raiseSpent != 10ULL || app.raiseTotalXp != totalToMaxLevel ||
+                app.raiseBonusMoney != 7ULL || app.raiseXpCoinCarry != 1 ||
+                app.raiseFeedTotal != savedFeed + 1 || app.raiseDailyFeedCount != 1 ||
+                app.raiseFoodCounts[2] != savedFood2 + 1 ||
+                raiseProgressFor(app.raiseTotalXp).level != kRaiseMaxLevel ||
+                app.raiseToastText.find(L"溢出") == std::wstring::npos) raisingOk = false;
+            app.feedRaisingCat(0); // 小鱼干: -5 coins, +5 XP + 1 carried XP -> +3 coins, carry 0
+            if (app.raiseSpent != 15ULL || app.raiseTotalXp != totalToMaxLevel ||
+                app.raiseBonusMoney != 10ULL || app.raiseXpCoinCarry != 0 ||
+                app.raiseFeedTotal != savedFeed + 2 || app.raiseDailyFeedCount != 2 ||
+                app.raiseBalance() != 5ULL) raisingOk = false;
+            app.raiseTotalXp = savedXp;
+            app.raiseSpent = savedSpent;
+            app.raiseActiveMs = savedActive;
+            app.raiseFeedTotal = savedFeed;
+            app.raiseLastWallMs = savedLast;
+            app.raiseLastAwakeMs = savedAwake;
+            app.raiseSavedWallMs = savedSaved;
+            app.raiseDailyActiveMs = savedDailyActive;
+            app.raiseDailyFeedCount = savedDailyFeed;
+            app.raiseDailyMask = savedDailyMask;
+            app.raiseDailyDay = savedDailyDay;
+            app.raiseFoodCounts[0] = savedFood0;
+            app.raiseFoodCounts[2] = savedFood2;
+            app.raiseBonusMoney = savedBonus;
+            app.raiseXpCoinCarry = savedCarry;
+        }
         app.raisingEnabled = false;
         app.hideTimeBubble();
         app.raiseHoldArmed = false;
         if (app.timeTipWin.visible() || app.raisingPanelShown.load()) raisingOk = false;
-        app.raiseActiveMs = 0; app.raiseLastWallMs = 0; app.raiseSavedWallMs = 0;
+        app.raiseActiveMs = 0; app.raiseLastWallMs = 0; app.raiseLastAwakeMs = 0; app.raiseSavedWallMs = 0;
         app.raiseSpent = 0; app.raiseTotalXp = 0;
     }
 
@@ -8384,7 +9180,25 @@ int runSelfTest(HINSTANCE hInst) {
         if (!creativeui::analyzeImageTheme(makeImg(1), 96, 96, theme) || theme.style != 1 || creativeui::colorDistance(theme.pattern, 0xFF5C3A24u) > 8.0) imageRecogOk = false;
         if (!creativeui::analyzeImageTheme(makeImg(2), 96, 96, theme) || theme.style != 2 || creativeui::colorDistance(theme.pattern, 0xFF35434Fu) > 8.0) imageRecogOk = false;
         if (!creativeui::analyzeImageTheme(makeImg(3), 96, 96, theme) || theme.style != 3) imageRecogOk = false;
-        std::vector<uint32_t> empty(16, 0); if (creativeui::analyzeImageTheme(empty, 4, 4, theme)) imageRecogOk = false;
+    std::vector<uint32_t> empty(16, 0); if (creativeui::analyzeImageTheme(empty, 4, 4, theme)) imageRecogOk = false;
+    }
+
+    // The right-click panel exposes exactly one open command and one exit command.
+    bool trayMenuOk = false, trayMenuCountOk = false, trayMenuSepOk = false, trayMenuOpenOk = false, trayMenuExitOk = false;
+    {
+        HMENU m = CreatePopupMenu();
+        if (m) {
+            app.appendTrayMenuItems(m);
+            wchar_t label[64] = L"";
+            trayMenuCountOk = GetMenuItemCount(m) == 3;
+            trayMenuSepOk = (GetMenuState(m, 1, MF_BYPOSITION) & MF_SEPARATOR) != 0;
+            trayMenuOpenOk = GetMenuItemID(m, 0) == IDM_OPEN_PANEL &&
+                GetMenuStringW(m, 0, label, 64, MF_BYPOSITION) > 0 && std::wcscmp(label, L"打开控制面板") == 0;
+            trayMenuExitOk = GetMenuItemID(m, 2) == IDM_EXIT &&
+                GetMenuStringW(m, 2, label, 64, MF_BYPOSITION) > 0 && std::wcscmp(label, L"退出") == 0;
+            trayMenuOk = trayMenuCountOk && trayMenuSepOk && trayMenuOpenOk && trayMenuExitOk;
+            DestroyMenu(m);
+        }
     }
 
     PROCESS_MEMORY_COUNTERS_EX pmc{};
@@ -8436,13 +9250,18 @@ int runSelfTest(HINSTANCE hInst) {
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
         << " private_kb=" << (pmc.PrivateUsage / 1024)
         << " working_set_kb=" << (pmc.WorkingSetSize / 1024)
+        << " tray_menu_ok=" << (trayMenuOk ? "true" : "false")
+        << " tray_menu_count=" << (trayMenuCountOk ? "true" : "false")
+        << " tray_menu_sep=" << (trayMenuSepOk ? "true" : "false")
+        << " tray_menu_open=" << (trayMenuOpenOk ? "true" : "false")
+        << " tray_menu_exit=" << (trayMenuExitOk ? "true" : "false")
         << "\n";
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
         !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !pinOk || !timeOk ||
         !fontsOk || !taskbarTextOk || !raisingOk || !hideCatOk || !dizzyOk || !cursorDistanceOk ||
         !cursorDirectionOk || !cursorLiveFollowOk || !restFacingOk || !cursorOffsetOk ||
-        !musicNodOk || !sleepControlOk || !newMotionOk || !textAutoHideOk) return 3;
+        !musicNodOk || !sleepControlOk || !newMotionOk || !textAutoHideOk || !trayMenuOk) return 3;
     return 0;
 }
 
@@ -8565,7 +9384,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
     DWORD waitParentPid = 0;
     if (argc >= 3 && wcscmp(argv[1], L"--wait-pid") == 0) waitParentPid = static_cast<DWORD>(_wtoi(argv[2]));
+    // Hidden integration-test hook: write the private loopback panel URL to a
+    // file after the server is listening. It is never shown in normal use.
+    std::wstring panelUrlOutput;
+    if (argc >= 3 && wcscmp(argv[1], L"--panel-url-file") == 0) panelUrlOutput = argv[2];
+    const bool openPanelOnStart = argc >= 2 && wcscmp(argv[1], L"--open-panel") == 0;
+    const bool launchedByTask = argc >= 2 && wcscmp(argv[1], L"--task") == 0;
     freeArgs();
+    g_autoStartTestMode = !panelUrlOutput.empty(); // integration tests must not touch the real task
     if (waitParentPid) {
         // A freshly downloaded version is launched from its permanent version
         // folder while the old process is still exiting. Wait for it to release
@@ -8587,8 +9413,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     g_app = &app;
     app.hInst = hInst;
     app.loadPrefs();
+    // A fresh launch starts a fresh companionship session: time while the app
+    // was closed is not part of the lifetime or today's active totals.
+    app.anchorRaiseClockNow();
     app.musicNod.setEnabled(app.musicNodEnabled);
-    syncAutoStartRegistration(); // visible in Task Manager > Startup apps, state mirrored
+    if (!launchedByTask) syncAutoStartRegistration();
     app.pinMoveWakeMuted.store(app.pinned, std::memory_order_relaxed);
     app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -8631,6 +9460,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         std::vector<std::wstring> legacyTaskbarTexts =
             findLegacyDataFile(L"taskbar-text.txt", taskbarTextDataPath);
         if (!legacyTaskbarTexts.empty()) app.taskbarText.mergeLegacyHistory(legacyTaskbarTexts);
+    }
+    app.startControlPanelBridge();
+    if (!panelUrlOutput.empty() && app.controlBridge.running()) {
+        std::ofstream urlOut(std::filesystem::path(panelUrlOutput), std::ios::binary | std::ios::trunc);
+        if (urlOut) { urlOut << app.controlBridge.url(); urlOut.flush(); }
     }
 
     // Spawn lightweight crash-recovery guard process
@@ -8697,6 +9531,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
     app.refreshTaskbarText();
     if (app.autoUpdateEnabled) app.startUpdate(catup::Auto, false);
+    if (openPanelOnStart) PostMessageW(app.msgHwnd, WM_COMMAND, IDM_OPEN_PANEL, 0);
 
     // Shed one-time initialization pages
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
@@ -8737,6 +9572,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // Clean teardown & restore cursor
     app.updateRaiseClock(true);
     app.closing = true;
+    app.bridgeStopping.store(true, std::memory_order_release);
+    app.controlBridge.stop();
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
     KillTimer(app.msgHwnd, IDT_TYPING_POLL);
     if (app.taskbarTextReady) {
