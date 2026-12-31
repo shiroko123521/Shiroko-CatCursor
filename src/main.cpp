@@ -49,9 +49,15 @@
 #include <thread>
 #include <vector>
 
+// The Windows SDK's rpcndr.h defines small as char.
+#ifdef small
+#undef small
+#endif
+
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -2820,9 +2826,8 @@ struct App {
     std::wstring updateReadyExe, updateReadyVersion;
     double textInputClearAtMs = 0.0;
     double nextTextInputProbeMs = 0.0;
-    std::atomic<unsigned long long> lastTextKeyTickMs{0}; // timestamp only; no key content is recorded
-    unsigned long long lastTypingWakeTick = 0;
-    std::atomic<unsigned long long> lastMouseActivityTickMs{0}; // set by global mouse hook; distinguishes mouse from keyboard idle input
+    ULONGLONG lastTextKeyTickMs = 0; // Updated and read on the GUI thread.
+    bool keyboardActivityRegistered = false;
     bool musicNodEnabled = false;
     musicnod::MusicNod musicNod;
     int sleepDelay = 5; // seconds from pointer stillness until Sleep
@@ -6213,6 +6218,7 @@ void updateSpriteSizes() {
         // resuming, so user pause and fullscreen auto-silence never accrue.
         if (raisingEnabled) updateRaiseClock(false);
         suspended = wantSuspend;
+        syncKeyboardActivity();
         dragging = false;
         fileDragging = false;
         filePushGrabbed = false;
@@ -6264,16 +6270,22 @@ void updateSpriteSizes() {
         syncActiveState();
     }
 
-    bool isCatInteractionSuppressed() const { return hideCat || textInputHidden; }
     bool isCatHiddenForDisplay() const { return hideCat || (textInputHidden && textInputHideMode == 1); }
+    bool isCatInteractionSuppressed() const { return isCatHiddenForDisplay(); }
 
-    void setTextInputHidden(bool shouldHide, double now) {
-        if (textInputHidden == shouldHide) return;
-        textInputHidden = shouldHide;
+    void setTextInputHidden(bool active, double now) {
+        if (textInputHidden == active) return;
+        const bool wasHidden = isCatHiddenForDisplay();
+        textInputHidden = active;
         textInputClearAtMs = 0.0;
-        if (shouldHide) {
-            // Transient, automatic hide: mirrors manual hide cleanup but keeps
-            // the user's "隐藏小猫" preference untouched.
+        applyTextVisibilityChange(wasHidden, now);
+    }
+
+    void applyTextVisibilityChange(bool wasHidden, double now) {
+        // Dimming only changes layer alpha. Keep gestures and queued taps alive.
+        const bool hidden = isCatHiddenForDisplay();
+        if (wasHidden == hidden) return;
+        if (hidden) {
             timePressCandidate = false;
             hideTimeBubble();
             hasOrigin = false;
@@ -6283,13 +6295,8 @@ void updateSpriteSizes() {
             cancelYarnImmediately();
             mouseRing.clear();
             musicNod.suspend();
-            yarnWin.hide(true);
-            if (textInputHideMode == 1) {
-                catWin.hide(true);
-                sharedScratch.release();
-            } else if (!hideCat) {
-                updateSpriteSizes();
-            }
+            catWin.hide(true);
+            sharedScratch.release();
             inLowPowerTier.store(false, std::memory_order_relaxed);
             wakeSignaled.store(false, std::memory_order_relaxed);
         } else {
@@ -6304,9 +6311,7 @@ void updateSpriteSizes() {
         //    (games, Electron, custom-drawn editors, remote desktops) that do
         //    not expose a Win32 caret or the standard I-beam cursor slot.
         //    Only a timestamp is kept, never the typed characters.
-        unsigned long long lastKey = lastTextKeyTickMs.load(std::memory_order_acquire);
-        unsigned long long tick = GetTickCount64();
-        if (lastKey != 0 && tick >= lastKey && tick - lastKey <= 1400ULL) return true;
+        if (recentKeyboardActivity(GetTickCount64())) return true;
         // 2) Foreground control owns a Win32 text caret (covers typing anywhere,
         //    including when our themed wand / laser cursor is currently drawn).
         HWND fg = GetForegroundWindow();
@@ -6358,54 +6363,50 @@ void updateSpriteSizes() {
         autoHideTextInput = !autoHideTextInput;
         nextTextInputProbeMs = 0.0;
         if (!autoHideTextInput) setTextInputHidden(false, nowMs());
-        lastTextKeyTickMs.store(0, std::memory_order_release);
+        syncKeyboardActivity();
         savePrefs();
     }
 
-    // Runs on the GUI message-pumping thread about every 10 ms. GetLastInputInfo
-    // reports the most recent keyboard OR mouse input globally; our mouse hook
-    // records every mouse event separately. Therefore a last-input timestamp
-    // newer than the last mouse event means the user just typed a key. This
-    // needs no keyboard hook, captures short key taps, and works in every app
-    // (including games / Electron / remote desktops). Only a timestamp is kept.
-    void pollTypingActivity() {
-        if (selfTest || suspended || hideCat || !autoHideTextInput) return;
-        LASTINPUTINFO li{}; li.cbSize = sizeof(li);
-        if (!GetLastInputInfo(&li)) return;
-        ULONGLONG now64 = GetTickCount64();
-        DWORD age = GetTickCount() - li.dwTime; // unsigned wrap-safe
-        if (age > 60000u) return;
-        ULONGLONG inputTick = now64 - age;
-        ULONGLONG mouseTick = lastMouseActivityTickMs.load(std::memory_order_relaxed);
-        if (inputTick <= mouseTick + 1ULL) return;
-        ULONGLONG previous = lastTextKeyTickMs.load(std::memory_order_relaxed);
-        if (inputTick <= previous) return;
-        lastTextKeyTickMs.store(inputTick, std::memory_order_release);
-        // A fresh key press should take effect on this same timer tick, not wait
-        // for the previous probe interval to expire.
+    // Touchpad contact can update GetLastInputInfo without a matching mouse
+    // event. Use keyboard notifications for the typing timer instead.
+    void syncKeyboardActivity() {
+        const bool enable = autoHideTextInput && !hideCat && !suspended && !closing;
+        lastTextKeyTickMs = 0;
+        if (selfTest || keyboardActivityRegistered == enable) return;
+        RAWINPUTDEVICE device{};
+        device.usUsagePage = 0x01; // Generic Desktop
+        device.usUsage = 0x06; // Keyboard
+        device.dwFlags = enable ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+        device.hwndTarget = enable ? msgHwnd : nullptr;
+        // Caret and I-beam detection still work if registration fails.
+        if (RegisterRawInputDevices(&device, 1, sizeof(device)))
+            keyboardActivityRegistered = enable;
+    }
+
+    void noteRawInput(const RAWINPUTHEADER& header) {
+        // A precision touchpad report can have a null device handle.
+        // Pointer input must neither start nor extend the typing timer.
+        if (header.dwType != RIM_TYPEKEYBOARD || !header.hDevice) return;
+        RID_DEVICE_INFO info{};
+        info.cbSize = sizeof(info);
+        UINT size = sizeof(info);
+        if (GetRawInputDeviceInfoW(header.hDevice, RIDI_DEVICEINFO, &info, &size) == UINT(-1) ||
+            info.dwType != RIM_TYPEKEYBOARD) return;
+        lastTextKeyTickMs = GetTickCount64();
         nextTextInputProbeMs = 0.0;
-        if (inputTick - lastTypingWakeTick >= 100ULL || inputTick < lastTypingWakeTick) {
-            lastTypingWakeTick = inputTick;
-            PostMessageW(msgHwnd, WM_APP_WAKE, 0, 0);
-        }
+    }
+
+    bool recentKeyboardActivity(ULONGLONG tick) const {
+        return lastTextKeyTickMs && tick >= lastTextKeyTickMs && tick - lastTextKeyTickMs <= 1400;
     }
 
     void setTextInputHideMode(int mode) {
         mode = std::clamp(mode, 0, 1);
         if (textInputHideMode == mode) return;
+        const bool wasHidden = isCatHiddenForDisplay();
         textInputHideMode = mode;
         nextTextInputProbeMs = 0.0;
-        if (textInputHidden) {
-            if (mode == 1) {
-                catWin.hide(true);
-                yarnWin.hide(true);
-                sharedScratch.release();
-            } else if (!hideCat) {
-                hasPrevPt = false;
-                updateSpriteSizes();
-                lastMoveMs = nowMs();
-            }
-        }
+        applyTextVisibilityChange(wasHidden, nowMs());
         if (!selfTest) savePrefs();
     }
 
@@ -6449,6 +6450,7 @@ void updateSpriteSizes() {
     void toggleHideCat() {
         if (selfTest) return;
         hideCat = !hideCat;
+        syncKeyboardActivity();
         if (hideCat) {
             timePressCandidate = false;
             hideTimeBubble();
@@ -7319,7 +7321,6 @@ struct HookThreadInit {
 
 LRESULT CALLBACK mouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code >= 0 && g_app && g_app->hookActive.load(std::memory_order_acquire)) {
-        g_app->lastMouseActivityTickMs.store(GetTickCount64(), std::memory_order_relaxed);
         if (wParam == WM_MOUSEMOVE) {
             if (!g_app->pinMoveWakeMuted.load(std::memory_order_relaxed) &&
                 g_app->inLowPowerTier.load(std::memory_order_relaxed)) {
@@ -7391,7 +7392,6 @@ bool App::installMouseHook() {
         uninstallMouseHook();
         return false;
     }
-    lastMouseActivityTickMs.store(GetTickCount64(), std::memory_order_relaxed);
     return true;
 }
 
@@ -7440,6 +7440,17 @@ case WM_APP_TRAY:
                 else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) g_app->showTrayMenu();
             }
             return 0;
+        case WM_INPUT:
+            if (g_app && g_app->keyboardActivityRegistered && g_app->autoHideTextInput &&
+                !g_app->hideCat && !g_app->suspended && !g_app->closing) {
+                // Read only device metadata, never scan codes, key values or text.
+                RAWINPUTHEADER header{};
+                UINT bytes = sizeof(header);
+                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_HEADER, &header,
+                                    &bytes, sizeof(header)) == sizeof(header))
+                    g_app->noteRawInput(header);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_APP_MOUSE:
             if (g_app) g_app->handleMouseEvents(nowMs());
             return 0;
@@ -7495,7 +7506,6 @@ case WM_APP_TRAY:
                 g_app->checkFullscreen();
                 g_app->refreshTaskbarText();
     } else if (g_app && wp == IDT_TYPING_POLL) {
-        g_app->pollTypingActivity();
         g_app->pollTextInputAutoHide();
     } else if (g_app && wp == IDT_HOTKEY_RELEASE) {
         g_app->setHotkeyCapture(false);
@@ -9341,7 +9351,7 @@ int runSelfTest(HINSTANCE hInst) {
         if (!app.catWin.visible()) hideCatOk = false;
     }
 
-    bool textAutoHideOk = true;
+    bool textAutoHideOk = true, dimTapOk = false, dimScrollOk = false;
     {
         bool savedAuto = app.autoHideTextInput;
         int savedMode = app.textInputHideMode;
@@ -9352,19 +9362,53 @@ int runSelfTest(HINSTANCE hInst) {
         if (!hooksInstalled) textAutoHideOk = false;
         if (hooksInstalled) app.uninstallMouseHook();
         g_app = previousGlobalApp;
-        app.lastTextKeyTickMs.store(GetTickCount64(), std::memory_order_release);
+        RAWINPUTHEADER mouse{}, pad{}, anonymous{};
+        mouse.dwType = RIM_TYPEMOUSE;
+        pad.dwType = RIM_TYPEHID;
+        anonymous.dwType = RIM_TYPEKEYBOARD;
+        for (ULONGLONG previous : {0ULL, 1000ULL}) {
+            app.lastTextKeyTickMs = previous;
+            app.noteRawInput(mouse);
+            app.noteRawInput(pad);
+            app.noteRawInput(anonymous);
+            if (app.lastTextKeyTickMs != previous) textAutoHideOk = false;
+        }
+        if (!app.recentKeyboardActivity(2400) || app.recentKeyboardActivity(2401)) textAutoHideOk = false;
+        app.lastTextKeyTickMs = GetTickCount64();
         if (!app.textInputModeActive()) textAutoHideOk = false;
-        app.lastTextKeyTickMs.store(0, std::memory_order_release);
+        app.lastTextKeyTickMs = 0;
         app.autoHideTextInput = true;
         app.textInputHideMode = 0;
         app.setTextInputHidden(true, t);
         app.renderFrame(t); t += 16.0;
         // Semi-transparent mode stays rendered and visible, only the layer alpha drops.
-        if (!app.textInputHidden || !app.isCatInteractionSuppressed() || app.isCatHiddenForDisplay() || !app.catWin.visible() || app.yarnWin.visible()) textAutoHideOk = false;
+        if (!app.textInputHidden || app.isCatInteractionSuppressed() || app.isCatHiddenForDisplay() || !app.catWin.visible() || app.yarnWin.visible()) textAutoHideOk = false;
+        auto savedController = std::move(app.ctrl);
+        // Exercise the real event queue, including a touchpad tap delivered
+        // as down + up in a single frame, and two-finger scrolling.
+        auto checkGesture = [&](UINT msg, const char* state) {
+            app.ctrl.reset();
+            app.updateMonitorFor(center);
+            app.ensureController((center.x - app.monRect.left) / app.dpiScale,
+                                 (center.y - app.monRect.top) / app.dpiScale, t);
+            app.ctrl->update(.016, t);
+            app.mouseRing.push({msg, center, WHEEL_DELTA});
+            if (msg == WM_LBUTTONDOWN) app.mouseRing.push({WM_LBUTTONUP, center, 0});
+            app.handleMouseEvents(t);
+            t += 16;
+            return std::strcmp(app.ctrl->update(.016, t).state, state) == 0;
+        };
+        dimTapOk = checkGesture(WM_LBUTTONDOWN, "pawLeft");
+        dimScrollOk = checkGesture(WM_MOUSEWHEEL, "roll");
+        if (!dimTapOk || !dimScrollOk) textAutoHideOk = false;
         // Switching to full hidden while active must hide immediately and restore on leaving.
         app.setTextInputHideMode(1);
         app.renderFrame(t); t += 16.0;
         if (!app.isCatHiddenForDisplay() || app.catWin.visible()) textAutoHideOk = false;
+        if (checkGesture(WM_LBUTTONDOWN, "pawLeft")) textAutoHideOk = false;
+        app.setTextInputHideMode(0);
+        if (!checkGesture(WM_LBUTTONDOWN, "pawLeft")) textAutoHideOk = false;
+        app.ctrl = std::move(savedController);
         app.setTextInputHidden(false, t);
         app.renderFrame(t); t += 16.0;
         if (app.textInputHidden || app.isCatInteractionSuppressed() || app.isCatHiddenForDisplay() || !app.catWin.visible()) textAutoHideOk = false;
@@ -9527,6 +9571,8 @@ int runSelfTest(HINSTANCE hInst) {
         << " image_recog_ok=" << (imageRecogOk ? "true" : "false")
         << " hide_cat_ok=" << (hideCatOk ? "true" : "false")
         << " text_autohide_ok=" << (textAutoHideOk ? "true" : "false")
+        << " dim_tap_ok=" << (dimTapOk ? "true" : "false")
+        << " dim_scroll_ok=" << (dimScrollOk ? "true" : "false")
         << " dizzy_ok=" << (dizzyOk ? "true" : "false")
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
@@ -9808,6 +9854,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         POINT pt{};
         GetCursorPos(&pt);
         double tNow = nowMs();
+        app.syncKeyboardActivity();
         app.pollPointer(pt, tNow);
         app.renderFrame(tNow);
         app.armNextTimer(tNow);
@@ -9855,6 +9902,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // Clean teardown & restore cursor
     app.updateRaiseClock(true);
     app.closing = true;
+    app.syncKeyboardActivity();
     app.unregisterAllHotkeys();
     KillTimer(app.msgHwnd, IDT_HOTKEY_RELEASE);
     app.bridgeStopping.store(true, std::memory_order_release);
